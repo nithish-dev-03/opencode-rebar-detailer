@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Minimal input helpers: PDF text extraction and foundation-schedule parsing."""
+import json
+import re
+import shutil
+import subprocess
+
+try:
+    from pypdf import PdfReader
+except Exception:  # pragma: no cover
+    PdfReader = None
+
+
+def safe_json(obj):
+    return json.dumps(obj, indent=2, default=str)
+
+
+def _normalize_lines(text):
+    """Collapse the huge runs of padding whitespace pdftotext -layout produces."""
+    return "\n".join(" ".join(line.split()) for line in text.splitlines())
+
+
+def extract_pdf(path):
+    """Extract text from a PDF, preferring pdftotext -layout for tables."""
+    info = {"file": str(path), "pages": 0, "text": "", "error": None, "method": None}
+    if shutil.which("pdftotext"):
+        try:
+            proc = subprocess.run(
+                ["pdftotext", "-layout", str(path), "-"],
+                capture_output=True, text=True, timeout=240,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                info["text"] = _normalize_lines(proc.stdout)
+                info["method"] = "pdftotext -layout"
+                try:
+                    p = subprocess.run(["pdfinfo", str(path)], capture_output=True, text=True, timeout=30)
+                    m = re.search(r"^Pages:\s+(\d+)", p.stdout or "", re.M)
+                    if m:
+                        info["pages"] = int(m.group(1))
+                except Exception:
+                    pass
+                return info
+            info["error"] = (proc.stderr or "").strip()[:300] or None
+        except Exception as exc:
+            info["error"] = str(exc)
+    try:
+        if PdfReader is None:
+            raise RuntimeError("Neither pdftotext nor pypdf is available")
+        reader = PdfReader(str(path))
+        info["pages"] = len(reader.pages)
+        info["text"] = _normalize_lines("\n".join(p.extract_text() or "" for p in reader.pages))
+        info["method"] = "pypdf"
+    except Exception as exc:
+        info["error"] = str(exc)
+    return info
+
+
+def parse_bar_spec(token):
+    """Parse reinforcement tokens like T12@150, 12@150, T12-150, 12 dia @ 150."""
+    if not token:
+        return None
+    t = token.strip().upper().replace(" ", "")
+    if t in {"-", "--", "N/A", "NIL", "NONE"}:
+        return None
+    m = re.match(r"^([TRDB])?(\d+(?:\.\d+)?)(?:@|[-/])(\d+(?:\.\d+)?)$", t)
+    if m:
+        return {"dia_mm": float(m.group(2)), "spacing_mm": float(m.group(3))}
+    m = re.match(r"^([TRDB])?(\d+(?:\.\d+)?)$", t)
+    if m:
+        return {"dia_mm": float(m.group(2)), "spacing_mm": None}
+    return None
+
+
+def parse_footing_schedule(text):
+    """Find foundation schedule rows: Mark Width Length Thickness bottom-long bottom-short top-long top-short."""
+    rows = []
+    token_re = re.compile(r"\b([A-Za-z]{1,4}\d{1,4}[A-Za-z]?)\b")
+    for raw in text.splitlines():
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        tokens = line.split()
+        for i, tok in enumerate(tokens):
+            if not token_re.fullmatch(tok):
+                continue
+            rest = tokens[i + 1:]
+            if len(rest) < 7:
+                continue
+            try:
+                w, l, t = float(rest[0]), float(rest[1]), float(rest[2])
+            except ValueError:
+                continue
+            if not (100 <= w <= 20000 and 100 <= l <= 20000 and 50 <= t <= 5000):
+                continue
+            bot_long = parse_bar_spec(rest[3])
+            bot_short = parse_bar_spec(rest[4]) or bot_long
+            top_long = parse_bar_spec(rest[5])
+            top_short = parse_bar_spec(rest[6])
+            rows.append({
+                "member": tok,
+                "width_mm": w,
+                "length_mm": l,
+                "thickness_mm": t,
+                "bottom_long": bot_long,
+                "bottom_short": bot_short,
+                "top_long": top_long,
+                "top_short": top_short,
+            })
+            break
+    return rows
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: extract_inputs.py <pdf>")
+    info = extract_pdf(sys.argv[1])
+    print(json.dumps({"file": info["file"], "pages": info["pages"], "method": info["method"],
+                      "error": info["error"], "rows": parse_footing_schedule(info["text"])}, indent=2))
+
+
+def parse_bbs_rows(text, member):
+    """Parse simple bar bending schedule rows for a member from extracted PDF text.
+
+    Looks for lines like: ``Footing F1  32  T12  21  1820  1  10  10  0.888  16.16``.
+    Returns a list of dicts; never invents rows when the PDF has no BBS table.
+    """
+    out = []
+    wanted = str(member or "").strip().upper()
+    if not wanted:
+        return out
+    for raw in (text or "").splitlines():
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        tokens = line.split()
+        idx = None
+        for i, tok in enumerate(tokens):
+            if tok.strip(",;:").upper() == wanted and i > 0:
+                prev = tokens[i - 1].lower()
+                if prev in {"footing", "ftg", "foundation", "pad", "isolated"} or i == 0:
+                    idx = i
+                    break
+        if idx is None:
+            continue
+        rest = tokens[idx + 1:]
+        if len(rest) < 8:
+            continue
+        mark_tok, dia_tok = rest[0], rest[1]
+        if not re.fullmatch(r"\d{1,4}", mark_tok):
+            continue
+        mdia = re.fullmatch(r"[TBRD]?(\d+(?:\.\d+)?)", dia_tok.upper())
+        if not mdia:
+            continue
+        # shape code token then numeric columns: length, no. members, bars/member, total, kg/m, weight
+        nums = []
+        for tok in rest[2:]:
+            if re.fullmatch(r"-?\d+(?:\.\d+)?", tok):
+                nums.append(float(tok))
+        if len(nums) < 5:
+            continue
+        # Drop the shape code (first numeric token, usually 1-3 digits) if there are at least 6 numbers
+        cols = nums[1:] if len(nums) >= 6 else nums
+        if len(cols) < 4:
+            continue
+        length_mm = cols[0]
+        if not (200 <= length_mm <= 20000):
+            continue
+        total = int(cols[-3]) if len(cols) >= 5 else None
+        kgm = cols[-2] if len(cols) >= 5 else None
+        weight = cols[-1] if len(cols) >= 5 else None
+        out.append({
+            "member": wanted,
+            "mark": str(mark_tok),
+            "dia_mm": float(mdia.group(1)),
+            "length_mm": length_mm,
+            "total": total,
+            "kg_per_m": kgm,
+            "weight_kg": weight,
+        })
+    return out

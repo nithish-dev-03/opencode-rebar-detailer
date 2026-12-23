@@ -1,0 +1,52 @@
+# Pipeline scratch files, backups, conversions, and request reports
+.tmp/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# CAD drawings, PDFs, and AutoCAD temporary/lock files
+# (prevents accidentally committing large or client-proprietary files;
+# add negation rules like !samples/demo.dxf if you intend to track samples)
+*.dwg
+*.dxf
+*.pdf
+*.bak
+*.dwl
+*.dwl2
+*.sv$
+*.ac$
+*.err
+plot.log
+
+# Logs
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
