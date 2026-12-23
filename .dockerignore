@@ -1,0 +1,39 @@
+# VCS
+.git
+.gitignore
+
+# Runtime scratch, backups, conversions, and request reports
+.tmp
+
+# Python
+__pycache__
+*.py[cod]
+*$py.class
+.venv
+venv
+env
+.pytest_cache
+.ruff_cache
+.mypy_cache
+
+# Secrets & local env
+.env
+.env.*
+
+# CAD / PDF working files (mount at runtime via -v /data)
+*.dwg
+*.dxf
+*.pdf
+*.bak
+*.dwl
+*.dwl2
+*.sv$
+*.ac$
+
+# Docs & editor/OS noise
+README.md
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+*.log

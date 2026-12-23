@@ -1,0 +1,17 @@
+services:
+  rebar-pipeline:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: autocad-rebar-automation:latest
+    working_dir: /app
+    environment:
+      ODA_FILE_CONVERTER: /opt/oda-file-converter/ODAFileConverter
+      XVFB_BIN: /usr/bin/Xvfb
+    volumes:
+      # Directory containing your PDF schedule and DXF/DWG drawing (updated in place)
+      - ${WORK_DIR:-.}:/data
+      # Persist backups and JSON request reports on the host
+      - ./.tmp:/app/.tmp
+      # Read-only mount of host ODA File Converter (required only for .dwg files)
+      - ${ODA_DIR:-${HOME}/.local/opt/oda-file-converter}:/opt/oda-file-converter:ro

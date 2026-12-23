@@ -20,6 +20,9 @@ Update **existing** AutoCAD `.dwg` or `.dxf` drawings **in place** with standard
 .
 ├── AGENTS.md                               # Project workflow rules for OpenCode
 ├── config.md                               # Single source of truth for CAD layers & object mapping
+├── compose.yaml                            # Docker Compose service (mounts drawings, .tmp/, and ODA)
+├── Dockerfile                              # Container image with Python, poppler-utils, Xvfb & Qt/XCB libs
+├── .dockerignore                           # Excludes .tmp/, CAD files, and caches from image build
 ├── opencode.jsonc                          # OpenCode config registering /detail-reinforcement
 ├── requirements.txt                        # Python dependencies
 └── .opencode/
@@ -60,6 +63,59 @@ This installs:
   2. `PATH`
   3. `~/.local/opt/oda-file-converter` and `~/.local/opt/xvfb`
   4. `/opt/oda-file-converter`
+
+## Docker
+
+The container packages Python 3.12, `ezdxf`, `pypdf`, `poppler-utils`, `Xvfb`, and the Qt6/XCB/OpenGL runtime libraries needed by ODA File Converter. Because ODA File Converter is proprietary, it is mounted read-only from the host at runtime instead of baked into the image (required only for `.dwg` files).
+
+### Build
+
+```bash
+docker compose build
+# or: docker build -t autocad-rebar-automation .
+```
+
+### Run with Docker Compose
+
+Pass the host directory containing your PDF and drawing via `WORK_DIR` (updated in place), and optionally override `ODA_DIR` if ODA File Converter is installed somewhere other than `~/.local/opt/oda-file-converter`:
+
+```bash
+WORK_DIR=/path/to/your/drawings docker compose run --rm rebar-pipeline \
+  --pdf /data/schedule.pdf \
+  --drawing /data/footings.dwg \
+  --prompt "add the detailed reinforcement diagram for F1 near its footing plan"
+```
+
+### Run with `docker run`
+
+```bash
+# DXF (no ODA mount needed)
+docker run --rm \
+  -v /path/to/your/drawings:/data \
+  -v "$PWD/.tmp:/app/.tmp" \
+  autocad-rebar-automation \
+  --pdf /data/schedule.pdf \
+  --drawing /data/footings.dxf \
+  --prompt "add the detailed reinforcement diagram for F1 near its footing plan"
+
+# DWG (mount host ODA File Converter read-only)
+docker run --rm \
+  -v /path/to/your/drawings:/data \
+  -v "$PWD/.tmp:/app/.tmp" \
+  -v "$HOME/.local/opt/oda-file-converter:/opt/oda-file-converter:ro" \
+  autocad-rebar-automation \
+  --pdf /data/schedule.pdf \
+  --drawing /data/footings.dwg \
+  --prompt "add the detailed reinforcement diagram for F1 near its footing plan"
+```
+
+To keep host file ownership on updated drawings and `.tmp/` reports, add `--user "$(id -u):$(id -g)"` (compose: `user: "${UID:-1000}:${GID:-1000}"`).
+
+To run one of the standalone helper scripts inside the container, override the entrypoint:
+
+```bash
+docker compose run --rm --entrypoint python3 rebar-pipeline .opencode/tools/layer_config.py
+```
 
 ## Usage
 
