@@ -55,12 +55,27 @@ def extract_pdf(path):
     return info
 
 
+NONE_TOKENS = {"-", "--", "---", "—", "–", "N/A", "NA", "N.A.", "N.A", "NIL", "NONE", "NOT APPLICABLE"}
+
+
+def is_none_token(token):
+    """True when a schedule cell explicitly says there is no bar (e.g. '-', N/A)."""
+    if token is None:
+        return False
+    return str(token).strip().upper() in NONE_TOKENS
+
+
 def parse_bar_spec(token):
-    """Parse reinforcement tokens like T12@150, 12@150, T12-150, 12 dia @ 150."""
-    if not token:
+    """Parse reinforcement tokens like T12@150, 12@150, T12-150, 12 dia @ 150.
+
+    Returns ``None`` for blank/explicitly-empty cells or unparseable tokens.
+    If only a diameter is present, ``spacing_mm`` is returned as ``None`` so the
+    caller can flag the missing spacing instead of inventing a value.
+    """
+    if token is None:
         return None
-    t = token.strip().upper().replace(" ", "")
-    if t in {"-", "--", "N/A", "NIL", "NONE"}:
+    t = str(token).strip().upper().replace(" ", "")
+    if not t or is_none_token(token):
         return None
     m = re.match(r"^([TRDB])?(\d+(?:\.\d+)?)(?:@|[-/])(\d+(?:\.\d+)?)$", t)
     if m:
@@ -72,7 +87,12 @@ def parse_bar_spec(token):
 
 
 def parse_footing_schedule(text):
-    """Find foundation schedule rows: Mark Width Length Thickness bottom-long bottom-short top-long top-short."""
+    """Find foundation schedule rows: Mark Width Length Thickness bottom-long bottom-short top-long top-short.
+
+    Raw reinforcement cell tokens are preserved (``*_token``) so missing or
+    explicitly-empty cells can be distinguished from values that failed to parse.
+    No missing reinforcement value is copied from another column.
+    """
     rows = []
     token_re = re.compile(r"\b([A-Za-z]{1,4}\d{1,4}[A-Za-z]?)\b")
     for raw in text.splitlines():
@@ -84,7 +104,7 @@ def parse_footing_schedule(text):
             if not token_re.fullmatch(tok):
                 continue
             rest = tokens[i + 1:]
-            if len(rest) < 7:
+            if len(rest) < 3:
                 continue
             try:
                 w, l, t = float(rest[0]), float(rest[1]), float(rest[2])
@@ -92,19 +112,27 @@ def parse_footing_schedule(text):
                 continue
             if not (100 <= w <= 20000 and 100 <= l <= 20000 and 50 <= t <= 5000):
                 continue
-            bot_long = parse_bar_spec(rest[3])
-            bot_short = parse_bar_spec(rest[4]) or bot_long
-            top_long = parse_bar_spec(rest[5])
-            top_short = parse_bar_spec(rest[6])
+
+            def cell(index):
+                return rest[index] if index < len(rest) else None
+
+            b_long_tok = cell(3)
+            b_short_tok = cell(4)
+            t_long_tok = cell(5)
+            t_short_tok = cell(6)
             rows.append({
                 "member": tok,
                 "width_mm": w,
                 "length_mm": l,
                 "thickness_mm": t,
-                "bottom_long": bot_long,
-                "bottom_short": bot_short,
-                "top_long": top_long,
-                "top_short": top_short,
+                "bottom_long": parse_bar_spec(b_long_tok),
+                "bottom_short": parse_bar_spec(b_short_tok),
+                "top_long": parse_bar_spec(t_long_tok),
+                "top_short": parse_bar_spec(t_short_tok),
+                "bottom_long_token": b_long_tok,
+                "bottom_short_token": b_short_tok,
+                "top_long_token": t_long_tok,
+                "top_short_token": t_short_tok,
             })
             break
     return rows

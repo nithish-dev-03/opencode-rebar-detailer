@@ -104,6 +104,7 @@ def load_layer_config(path=None):
 
     layers = []
     objects = {}
+    settings = {}
     found_layers = found_objects = False
     for table in tables:
         header = [h.strip().lower() for h in table[0]]
@@ -162,6 +163,20 @@ def load_layer_config(path=None):
                 layer = _clean_cell(row[i_layer])
                 if obj and layer:
                     objects[_norm(obj)] = layer
+        elif "setting" in header and "value" in header:
+            idx = {h: i for i, h in enumerate(header)}
+            i_set = idx["setting"]
+            i_val = idx["value"]
+            i_desc = next((i for i, h in enumerate(header) if "description" in h or "note" in h), None)
+            for row in table[1:]:
+                if len(row) <= max(i_set, i_val):
+                    continue
+                key = _clean_cell(row[i_set]).strip("`").strip().lower().replace(" ", "_")
+                val = _clean_cell(row[i_val]).strip("`").strip()
+                if not key:
+                    continue
+                desc = _clean_cell(row[i_desc]) if i_desc is not None and i_desc < len(row) else ""
+                settings[key] = {"value": val, "description": desc}
 
     if not found_layers:
         raise RuntimeError(f"No layer table found in {cfg_path} (expected columns: Layer Name, Color, ACI, Line Type, Also matches).")
@@ -169,7 +184,31 @@ def load_layer_config(path=None):
         raise RuntimeError(f"No Object -> Layer mapping table found in {cfg_path}.")
     if not layers:
         raise RuntimeError(f"Layer table in {cfg_path} is empty.")
-    return {"layers": layers, "objects": objects, "path": str(cfg_path)}, cfg_path
+    return {"layers": layers, "objects": objects, "settings": settings, "path": str(cfg_path)}, cfg_path
+
+
+def _parse_bool_setting(value, key):
+    s = str(value or "").strip().strip("`").strip().lower()
+    if s in {"true", "yes", "y", "1", "on", "enable", "enabled"}:
+        return True
+    if s in {"false", "no", "n", "0", "off", "disable", "disabled"}:
+        return False
+    raise RuntimeError(
+        f"Invalid boolean value for workflow setting '{key}' in config.md: {value!r}. "
+        "Use true or false."
+    )
+
+
+def build_template_enabled(config):
+    """Return the ``build_template`` workflow flag from loaded config.md.
+
+    Missing flag defaults to False (manual drawing brief) so template creation
+    is never enabled implicitly.
+    """
+    entry = (config.get("settings") or {}).get("build_template")
+    if entry is None:
+        return False
+    return _parse_bool_setting(entry.get("value"), "build_template")
 
 
 class LayerResolver:
@@ -309,4 +348,10 @@ def _layer_in_use(doc, layer_name):
 if __name__ == "__main__":
     import json
     cfg, path = load_layer_config()
-    print(json.dumps({"path": str(path), "layers": cfg["layers"], "objects": cfg["objects"]}, indent=2))
+    print(json.dumps({
+        "path": str(path),
+        "settings": cfg.get("settings", {}),
+        "build_template": build_template_enabled(cfg),
+        "layers": cfg["layers"],
+        "objects": cfg["objects"],
+    }, indent=2))

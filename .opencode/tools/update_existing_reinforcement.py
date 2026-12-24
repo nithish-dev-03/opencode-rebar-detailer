@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Insert or update a grouped reinforcement detail inside an existing DXF.
+"""Create or replace the grouped reinforcement detail template inside an existing DXF.
 
-The drawing is edited in place. Only the generated block definition and its
-block reference for the requested member are touched; all other drawing data
-is left untouched. A backup is written under .tmp/backups/.
+The drawing is edited in place. Only the generated ``REBAR_DETAIL_<member>``
+block definition is created or replaced; no block reference (INSERT) is added
+or moved, and all modelspace entities are left untouched. A backup is written
+under .tmp/backups/.
 
 Usage:
     python3 update_existing_reinforcement.py <drawing.dxf> --member F1 \
-        --spec spec.json [--position auto] [--report report.json]
+        --spec spec.json [--report report.json]
 """
 import argparse
 import json
@@ -19,7 +20,6 @@ from datetime import datetime
 from pathlib import Path
 
 import ezdxf
-from ezdxf import bbox as ezbbox
 from ezdxf.enums import TextEntityAlignment
 
 HERE = Path(__file__).resolve().parent
@@ -317,153 +317,6 @@ def find_member_geometry(msp, member, dims=None):
 
 
 # --------------------------------------------------------------------------
-# Collision-free placement next to the footing
-# --------------------------------------------------------------------------
-def _collect_obstacles(msp, rect, pad):
-    obs = []
-    x0, y0, x1, y1 = rect
-    for e in msp:
-        # Skip only our own previously inserted detail block reference (by block name).
-        # Block contents now live on the standard layers from config.md, so layer
-        # names must not be used to skip obstacles.
-        if e.dxftype() == "INSERT" and str(e.dxf.name).upper().startswith("REBAR_DETAIL_"):
-            continue
-        try:
-            b = ezbbox.extents([e])
-        except Exception:
-            continue
-        if not b.has_data:
-            continue
-        if b.extmax.x < x0 - pad or b.extmin.x > x1 + pad or b.extmax.y < y0 - pad or b.extmin.y > y1 + pad:
-            continue
-        obs.append((e, (b.extmin.x, b.extmin.y, b.extmax.x, b.extmax.y)))
-    return obs
-
-
-def _seg_rect(p, q, r):
-    x0, y0, x1, y1 = r
-    dx, dy = q[0] - p[0], q[1] - p[1]
-    t0, t1 = 0.0, 1.0
-    for p0, dp in ((-dx, p[0] - x0), (dx, x1 - p[0]), (-dy, p[1] - y0), (dy, y1 - p[1])):
-        if abs(dp) < 1e-12:
-            if p0 > 0:
-                return False
-            continue
-        t = p0 / dp
-        if dp < 0:
-            if t > t1:
-                return False
-            t0 = max(t0, t)
-        else:
-            if t < t0:
-                return False
-            t1 = min(t1, t)
-    return t0 <= t1
-
-
-def _pt_in(pt, r):
-    return r[0] <= pt[0] <= r[2] and r[1] <= pt[1] <= r[3]
-
-
-def _exact_hit(e, r):
-    t = e.dxftype()
-    if t == "LINE":
-        return _seg_rect((e.dxf.start.x, e.dxf.start.y), (e.dxf.end.x, e.dxf.end.y), r)
-    if t == "LWPOLYLINE":
-        pts = [(float(p[0]), float(p[1])) for p in e.get_points("xy")]
-        if not pts:
-            return False
-        segs = list(zip(pts, pts[1:]))
-        if e.closed:
-            segs.append((pts[-1], pts[0]))
-        if any(_pt_in(p, r) for p in pts):
-            return True
-        return any(_seg_rect(a, b, r) for a, b in segs)
-    if t == "POLYLINE":
-        try:
-            pts = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in e.vertices]
-        except Exception:
-            return True
-        if not pts:
-            return False
-        segs = list(zip(pts, pts[1:]))
-        if e.is_closed:
-            segs.append((pts[-1], pts[0]))
-        if any(_pt_in(p, r) for p in pts):
-            return True
-        return any(_seg_rect(a, b, r) for a, b in segs)
-    return True  # solid bbox for hatches / blocks / texts / circles / dims
-
-
-def _count_collisions(obstacles, r):
-    hits = 0
-    examples = []
-    for e, br in obstacles:
-        if br[2] < r[0] or br[0] > r[2] or br[3] < r[1] or br[1] > r[3]:
-            continue
-        if _exact_hit(e, r):
-            hits += 1
-            if len(examples) < 4:
-                examples.append(f"{e.dxftype()}@{e.dxf.layer}")
-    return hits, examples
-
-
-def find_free_spot(msp, footing_rect, block_bbox, obstacles=None, max_gap=None):
-    """Return occupied rectangle + insert point for the block near the footing."""
-    fx0, fy0, fx1, fy1 = footing_rect
-    bx0, by0, bx1, by1 = block_bbox
-    bw, bh = bx1 - bx0, by1 - by0
-    fw, fh = fx1 - fx0, fy1 - fy0
-    gap0 = max(50.0, 0.04 * min(fw, fh))
-    gstep = max(75.0, gap0 * 2.0)
-    if max_gap is None:
-        max_gap = max(4.0 * max(fw, fh), 3.0 * max(bw, bh))
-    pad = max_gap + max(bw, bh) + gstep
-    if obstacles is None:
-        obstacles = _collect_obstacles(msp, footing_rect, pad)
-
-    def positions(gap):
-        yield "right", fx1 + gap, fy0
-        yield "left", fx0 - gap - bw, fy0
-        yield "above", fx0, fy1 + gap
-        yield "below", fx0, fy0 - gap - bh
-        yield "above-left", fx0 - gap - bw, fy1 + gap
-        yield "above-right", fx1 + gap, fy1 + gap
-        yield "below-left", fx0 - gap - bw, fy0 - gap - bh
-        yield "below-right", fx1 + gap, fy0 - gap - bh
-
-    best_min = None
-    gap = gap0
-    while gap <= max_gap:
-        for name, ox, oy in positions(gap):
-            r = (ox, oy, ox + bw, oy + bh)
-            hits, examples = _count_collisions(obstacles, r)
-            if hits == 0:
-                insert_pt = (ox - bx0, oy - by0)
-                return {
-                    "insert": [round(insert_pt[0], 3), round(insert_pt[1], 3)],
-                    "occupied_rect": [round(v, 2) for v in r],
-                    "gap": round(gap, 1), "direction": name,
-                    "placement": "near-member", "collisions": 0, "examples": [],
-                }
-            if best_min is None or hits < best_min[0]:
-                best_min = (hits, name, r, examples, gap)
-        gap += gstep
-
-    # Fallback: nearest spot with the fewest overlaps (reported so the engineer can review)
-    if best_min is not None:
-        hits, name, r, examples, gap = best_min
-        insert_pt = (r[0] - bx0, r[1] - by0)
-        return {
-            "insert": [round(insert_pt[0], 3), round(insert_pt[1], 3)],
-            "occupied_rect": [round(v, 2) for v in r],
-            "gap": round(gap, 1), "direction": name,
-            "placement": "near-member-overlap-risk", "collisions": hits, "examples": examples,
-        }
-    raise RuntimeError("Could not find any placement candidate near the footing.")
-
-
-# --------------------------------------------------------------------------
 # Detail block drawing
 # --------------------------------------------------------------------------
 def _block_name_referenced_by_dimension(doc, geom_name):
@@ -699,8 +552,13 @@ def _draw_bar_shape(block, x0, y0, bar, layers, h, body_style):
     leg values rotated either side (e.g. 1350 below, 250 left, (250) right).
     """
     l_bar, l_body = layers["bar"], layers["body"]
-    clear = float(bar.get("clear_span_mm") or (float(bar.get("cut_length_mm", 0)) - 2 * float(bar.get("leg_mm", 0)) or 1350.0))
-    leg = float(bar.get("leg_mm") or 200.0)
+    if bar.get("clear_span_mm") is None or bar.get("leg_mm") is None:
+        raise RuntimeError(
+            f"Bar {bar.get('tag') or bar.get('mark')} is missing clear span or leg length; "
+            "confirm schedule geometry/cover before drawing."
+        )
+    clear = float(bar["clear_span_mm"])
+    leg = float(bar["leg_mm"])
     sw = 1.9 * h
     sh = 1.5 * h
     block.add_lwpolyline([(x0, y0 + sh), (x0, y0), (x0 + sw, y0), (x0 + sw, y0 + sh)],
@@ -761,8 +619,13 @@ def _draw_plan_callout(block, bar, anchor, text_x, text_y, side, layers, h, body
 
 
 def _bar_callout_text(bar):
+    if bar.get("dia_mm") is None or bar.get("spacing_mm") is None or bar.get("count") is None:
+        raise RuntimeError(
+            f"Bar {bar.get('tag') or bar.get('mark')} is missing diameter, spacing or bar count; "
+            "confirm schedule data before drawing."
+        )
     dia = _fmt_num(float(bar["dia_mm"]))
-    spacing = _fmt_num(float(bar.get("spacing_mm") or 150.0))
+    spacing = _fmt_num(float(bar["spacing_mm"]))
     parts = [str(int(bar.get("count") or 0)), f"T{dia}"]
     if bar.get("bbs_mark"):
         parts.append(str(bar["bbs_mark"]))
@@ -850,7 +713,9 @@ def build_detail_block(doc, block_name, member, spec, resolver, scale, base_h,
     W = float(geo["width_mm"]) * scale
     L = float(geo["length_mm"]) * scale
     T = float(geo["thickness_mm"]) * scale
-    cover_mm = float(spec.get("cover_mm", 75))
+    if spec.get("cover_mm") is None:
+        raise RuntimeError("Concrete cover is missing; confirm cover before drawing the detail template.")
+    cover_mm = float(spec["cover_mm"])
     cover = cover_mm * scale
     h = base_h * 0.5               # body/label height (62.5 for the 1:25 sheet details)
     title_h = base_h * 1.0         # 5.0 mm title at 1:25 = 125
@@ -893,12 +758,13 @@ def build_detail_block(doc, block_name, member, spec, resolver, scale, base_h,
     block.add_lwpolyline([(cover, cover), (W - cover, cover), (W - cover, L - cover),
                           (cover, L - cover)], close=True, dxfattribs={"layer": l_cover})
 
-    # Column rectangle: use detected S-COLS geometry scaled to the detail; else proportional default.
-    if col_rel:
-        cx0, cy0, cx1, cy1 = col_rel
-    else:
-        cw0, ch0 = 0.167 * W, 0.47 * L
-        cx0, cy0, cx1, cy1 = W / 2.0 - cw0 / 2.0, L / 2.0 - ch0 / 2.0, W / 2.0 + cw0 / 2.0, L / 2.0 + ch0 / 2.0
+    # Column rectangle must come from the existing drawing (never a fabricated default).
+    if not col_rel:
+        raise RuntimeError(
+            "Column outline inside the footing was not found in the supplied drawing; "
+            "define/draw the column on a COL layer (e.g. S-COLS) or confirm column geometry before building the template."
+        )
+    cx0, cy0, cx1, cy1 = col_rel
     col_pts = [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)]
     block.add_lwpolyline(col_pts, close=True, dxfattribs={"layer": l_conc})
     try:
@@ -916,6 +782,8 @@ def build_detail_block(doc, block_name, member, spec, resolver, scale, base_h,
     bottom_short = spec.get("bottom_short")
     top_long = spec.get("top_long")
     top_short = spec.get("top_short")
+    if not (bottom_long or bottom_short):
+        raise RuntimeError("Bottom reinforcement is missing; confirm the schedule before drawing the detail template.")
     if bottom_long:
         _draw_plan_bar(block, l_bar, "v", rep_x, cover, L, W, L, dot_r)
     if bottom_short:
@@ -1014,7 +882,7 @@ def build_detail_block(doc, block_name, member, spec, resolver, scale, base_h,
         cw = cx1 - cx0
         col_sx0 = max(cover, min(W - cover - cw, cx0))
         col_sx1 = col_sx0 + cw
-        col_h = (cy1 - cy0) * scale if col_rel else 0.45 * L
+        col_h = (cy1 - cy0) * scale
         ch = max(2.5 * h, min(col_h * 0.65, 8.0 * h))
         block.add_lwpolyline([(col_sx0, sy_top), (col_sx0, sy_top + ch), (col_sx1, sy_top + ch),
                               (col_sx1, sy_top)], dxfattribs={"layer": l_conc})
@@ -1029,7 +897,10 @@ def build_detail_block(doc, block_name, member, spec, resolver, scale, base_h,
                         (W / 2.0, sy_bottom - 5.6 * h), 0, h, dimstyle, dim_override)
 
         # Section bars: U-bar for bottom longitudinal bars + transverse bar dots
-        r_bar = max(3.0, float((bottom_long or bottom_short or {}).get("dia_mm", 12.0)) * 0.5 * scale)
+        _base_bar = bottom_long if (bottom_long or {}).get("dia_mm") is not None else bottom_short
+        if not _base_bar or _base_bar.get("dia_mm") is None:
+            raise RuntimeError("Bottom bar diameter is missing; confirm schedule before drawing the section.")
+        r_bar = max(3.0, float(_base_bar["dia_mm"]) * 0.5 * scale)
         u_bar = bottom_long or bottom_short
         y_b = sy_bottom + cover + r_bar
         if u_bar:
@@ -1150,7 +1021,7 @@ def _snapshot_handles(msp):
     return {e.dxf.handle for e in msp if e.dxf.handle}
 
 
-def update_drawing(drawing_path, member, spec, position="auto", report_path=None, config_path=None):
+def update_drawing(drawing_path, member, spec, report_path=None, config_path=None):
     drawing_path = Path(drawing_path).resolve()
     member = norm_id(member)
 
@@ -1185,32 +1056,12 @@ def update_drawing(drawing_path, member, spec, position="auto", report_path=None
         ]
     # T.O.F / thickness wording from the existing member section or prompt; never fabricated
     level_info = find_level_info(msp, member, spec)
+    before = _snapshot_handles(msp)
     block = build_detail_block(doc, block_name, member, spec, resolver, scale, base_h,
                                col_rel=col_rel, level_info=level_info)
-    b = ezbbox.extents(block)
-    if not b.has_data:
-        raise RuntimeError("Generated detail block is empty.")
-    block_bbox = (b.extmin.x, b.extmin.y, b.extmax.x, b.extmax.y)
-
-    if position == "auto":
-        placement = find_free_spot(msp, rect, block_bbox)
-        px, py = placement["insert"]
-    else:
-        px, py = map(float, position.split(","))
-        placement = {"insert": [px, py], "placement": "explicit", "collisions": 0}
-
-    insert_layer = resolver.layer_for("detail_block_insert")
-    before = _snapshot_handles(msp)
-    insert = None
-    for e in msp.query("INSERT"):
-        if e.dxf.name == block_name:
-            insert = e
-            break
-    if insert is None:
-        insert = msp.add_blockref(block_name, (px, py), dxfattribs={"layer": insert_layer})
-    else:
-        insert.dxf.insert = (px, py)
-        insert.dxf.layer = insert_layer
+    if len(block) == 0:
+        raise RuntimeError("Generated detail template block is empty.")
+    block_entity_count = len(block)
     after = _snapshot_handles(msp)
     added_handles = sorted(after - before)
     removed_handles = sorted(before - after)
@@ -1224,7 +1075,8 @@ def update_drawing(drawing_path, member, spec, position="auto", report_path=None
     check_doc = ezdxf.readfile(str(drawing_path))
     check_msp = check_doc.modelspace()
     auditor = check_doc.audit()
-    inserted = [e for e in check_msp.query("INSERT") if e.dxf.name == block_name]
+    checked_block = check_doc.blocks.get(block_name) if block_name in check_doc.blocks else None
+    template_entity_count = len(checked_block) if checked_block is not None else 0
     audit_errors = len(auditor.errors)
 
     report = {
@@ -1238,25 +1090,19 @@ def update_drawing(drawing_path, member, spec, position="auto", report_path=None
         "footing_source": found["rect_source"],
         "drawing_scale": round(scale, 6),
         "block": block_name,
-        "insert_layer": insert_layer,
-        "insert": [round(px, 3), round(py, 3)],
-        "placement": placement.get("placement"),
-        "placement_direction": placement.get("direction"),
-        "placement_gap": placement.get("gap"),
-        "placement_occupied_rect": placement.get("occupied_rect"),
-        "placement_collisions": placement.get("collisions", 0),
-        "placement_examples": placement.get("examples", []),
-        "block_entity_count": len(block),
+        "template_only": True,
+        "template_present_after_reload": template_entity_count > 0,
+        "template_entity_count": template_entity_count,
+        "block_entity_count": block_entity_count,
         "bbs_rows": len(spec.get("bbs", [])),
         "detail_options": dict(spec.get("options") or {}),
-        "column_source": "drawing S-COLS" if col_model else "proportional default",
+        "column_source": "drawing column outline (S-COLS/COL layer)" if col_model else None,
         "column_rect_relative": [round(v, 2) for v in col_rel] if col_rel else None,
         "level_info": level_info,
         "added_handles": added_handles,
         "removed_handles": removed_handles,
         "unchanged_entities": len(before),
         "modelspace_entities_after": len(check_msp),
-        "insert_present_after_reload": len(inserted) >= 1,
         "audit_errors": audit_errors,
         "backup": str(backup),
         "output_bytes": drawing_path.stat().st_size,
@@ -1279,12 +1125,11 @@ def main():
     ap.add_argument("drawing")
     ap.add_argument("--member", required=True)
     ap.add_argument("--spec", required=True)
-    ap.add_argument("--position", default="auto")
     ap.add_argument("--report", default=None)
     ap.add_argument("--config", default=None, help="Path to layer config.md (default: project config.md)")
     args = ap.parse_args()
     spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
-    print(json.dumps(update_drawing(args.drawing, norm_id(args.member), spec, args.position, args.report, args.config), indent=2))
+    print(json.dumps(update_drawing(args.drawing, norm_id(args.member), spec, args.report, args.config), indent=2))
 
 
 if __name__ == "__main__":

@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Handle one user request: PDF + existing DXF/DWG + natural-language prompt.
 
-The existing drawing is updated IN PLACE (DWG is round-tripped through DXF
-and written back over the same file). Only the requested member's detail block
-and its block reference are added/updated; a backup of the original drawing is
-kept under .tmp/backups/. No new DXF/DWG deliverable is created.
+A pre-build readiness check always runs first. When ``build_template`` is false
+in ``config.md`` (default), no drawing is edited and a detailed manual drawing
+brief is generated instead. When ``build_template`` is true and every required
+value is available, only the requested member's ``REBAR_DETAIL_<member>``
+template block definition is created/replaced in place (DWG is round-tripped
+through DXF and written back over the same file); no block reference/INSERT is
+created or moved and modelspace entities are left untouched. Missing required
+data blocks template creation and is reported explicitly. A backup of the
+original drawing is kept under .tmp/backups/ only in template-build mode. No
+new DXF/DWG deliverable is created.
 
 Usage:
     python3 request_pipeline.py --pdf <pdf> --drawing <dxf-or-dwg> --prompt "<request>"
-    python3 request_pipeline.py --raw '"<pdf>" "<drawing>" detailed reinforcement diagram for F1 near its footing'
+    python3 request_pipeline.py --raw '"<pdf>" "<drawing>" create detailed reinforcement template for F1'
 """
 import argparse
 import json
@@ -26,12 +32,17 @@ sys.path.insert(0, str(HERE))
 import ezdxf  # noqa: E402
 
 from convert_dwg import dwg_to_dxf, dxf_to_dwg  # noqa: E402
+from detail_readiness import assess_readiness, save_manual_brief  # noqa: E402
 from extract_inputs import (  # noqa: E402
-    extract_pdf, parse_bar_spec, parse_bbs_rows, parse_footing_schedule, safe_json,
+    extract_pdf, is_none_token, parse_bar_spec, parse_bbs_rows, parse_footing_schedule, safe_json,
 )
+from layer_config import build_template_enabled, load_layer_config  # noqa: E402
 from repair_structural_dxf import repair  # noqa: E402
 from resolve_request import resolve  # noqa: E402
 from update_existing_reinforcement import (  # noqa: E402
+    find_column_rect,
+    find_level_info,
+    find_member_geometry,
     member_id_from_prompt,
     norm_id,
     update_drawing,
@@ -51,7 +62,7 @@ def parse_cover(prompt, text):
     )
     if m:
         return float(m.group(1)), "PDF", False
-    return 75.0, "default assumption (not stated in footing schedule)", True
+    return None, "not found in user prompt or PDF", False
 
 
 def _positive_match(text, pattern):
@@ -97,25 +108,45 @@ def parse_tof_prompt(prompt):
 
 
 def _make_bar(bar, role, direction, span, dist, cover, thickness, tag, layer_offset=0.0):
-    """Build one scheduled bar with clear span + two U-bar legs (reference BBS convention)."""
+    """Build one scheduled bar with clear span + two U-bar legs (reference BBS convention).
+
+    Missing inputs are preserved as ``None`` and never replaced by invented
+    defaults; derived values are only calculated when the source data is complete.
+    """
     if not bar:
         return None
-    dia = float(bar["dia_mm"])
-    spacing = float(bar.get("spacing_mm") or 150.0)
-    usable = dist - 2.0 * cover
-    count = max(2, int(math.floor(usable / spacing + 1e-6)) + 1)
-    clear = max(100.0, span - 2.0 * cover)
-    leg = max(100.0, thickness - 2.0 * cover - layer_offset)
-    cut = clear + 2.0 * leg
-    kgm = round(dia * dia / 162.2, 3)   # BS 8666 unit mass for T12 = 0.888 kg/m
-    return {
+    dia = bar.get("dia_mm")
+    spacing = bar.get("spacing_mm")
+    out = {
         "mark": tag, "tag": tag, "role": role, "direction": direction,
-        "dia_mm": dia, "spacing_mm": spacing, "count": count,
-        "clear_span_mm": round(clear, 1), "leg_mm": round(leg, 1),
+        "dia_mm": float(dia) if dia is not None else None,
+        "spacing_mm": float(spacing) if spacing is not None else None,
+        "count": None,
+        "clear_span_mm": None, "leg_mm": None,
+        "cut_length_mm": None,
+        "weight_kg": None,
+        "kg_per_m": None,
+    }
+    if out["dia_mm"] is None or out["spacing_mm"] is None:
+        return out
+    if cover is None or thickness is None or span is None or dist is None:
+        return out
+    spacing = out["spacing_mm"]
+    usable = float(dist) - 2.0 * float(cover)
+    count = max(2, int(math.floor(usable / spacing + 1e-6)) + 1)
+    clear = max(100.0, float(span) - 2.0 * float(cover))
+    leg = max(100.0, float(thickness) - 2.0 * float(cover) - layer_offset)
+    cut = clear + 2.0 * leg
+    kgm = round(out["dia_mm"] * out["dia_mm"] / 162.2, 3)   # BS 8666 unit mass for T12 = 0.888 kg/m
+    out.update({
+        "count": count,
+        "clear_span_mm": round(clear, 1),
+        "leg_mm": round(leg, 1),
         "cut_length_mm": round(cut, 1),
         "weight_kg": round(cut / 1000.0 * kgm * count, 2),
         "kg_per_m": kgm,
-    }
+    })
+    return out
 
 
 def build_spec(pdf_path, prompt, member):
@@ -142,18 +173,27 @@ def build_spec(pdf_path, prompt, member):
     b_short = row.get("bottom_short")
     t_long = row.get("top_long")
     t_short = row.get("top_short")
-    off_b_short = 1.25 * float(b_short["dia_mm"]) if (b_long and b_short) else 0.0
-    off_t_short = 1.25 * float(t_short["dia_mm"]) if (t_long and t_short) else 0.0
-    bottom_long = _make_bar(b_long, "bottom", "y", L, W, cover, T, "B1", 0.0)
-    bottom_short = _make_bar(b_short, "bottom", "x", W, L, cover, T, "B2", off_b_short)
-    top_long = _make_bar(t_long, "top", "y", L, W, cover, T, "T1", 0.0)
-    top_short = _make_bar(t_short, "top", "x", W, L, cover, T, "T2", off_t_short)
+    off_b_short = 1.25 * float(b_short["dia_mm"]) if (b_long and b_short and b_short.get("dia_mm")) else 0.0
+    off_t_short = 1.25 * float(t_short["dia_mm"]) if (t_long and t_short and t_short.get("dia_mm")) else 0.0
+    cover_for_calc = cover if cover is not None else None
+    bottom_long = _make_bar(b_long, "bottom", "y", L, W, cover_for_calc, T, "B1", 0.0)
+    bottom_short = _make_bar(b_short, "bottom", "x", W, L, cover_for_calc, T, "B2", off_b_short)
+    top_long = _make_bar(t_long, "top", "y", L, W, cover_for_calc, T, "T1", 0.0)
+    top_short = _make_bar(t_short, "top", "x", W, L, cover_for_calc, T, "T2", off_t_short)
 
+    raw_schedule = {
+        "bottom_long": row.get("bottom_long_token"),
+        "bottom_short": row.get("bottom_short_token"),
+        "top_long": row.get("top_long_token"),
+        "top_short": row.get("top_short_token"),
+    }
     bars = [b for b in (bottom_long, bottom_short, top_long, top_short) if b]
     # Attach real BBS bar marks from the PDF when present (never guess mark numbers).
     bbs_pdf_rows = parse_bbs_rows(text, wanted)
     if bbs_pdf_rows:
         for bar in bars:
+            if bar.get("cut_length_mm") is None:
+                continue
             for r in bbs_pdf_rows:
                 if (int(round(float(r["dia_mm"]))) == int(round(bar["dia_mm"]))
                         and abs(float(r["length_mm"]) - float(bar["cut_length_mm"])) <= max(5.0, 0.02 * bar["cut_length_mm"])):
@@ -164,6 +204,8 @@ def build_spec(pdf_path, prompt, member):
 
     bbs = []
     for bar in bars:
+        if bar.get("cut_length_mm") is None or bar.get("count") is None:
+            continue
         bbs.append({
             "mark": bar.get("bbs_mark") or bar["tag"],
             "dia_mm": bar["dia_mm"],
@@ -179,18 +221,15 @@ def build_spec(pdf_path, prompt, member):
         })
 
     assumptions = []
-    if cover_assumed:
-        assumptions.append(
-            f"Cover {cover:.0f} mm assumed - the footing schedule does not state it; engineer to confirm."
-        )
-    else:
+    if cover is not None:
         assumptions.append(f"Cover {cover:.0f} mm from {cover_source}.")
     assumptions.append(
         "Bar shape = clear span + 2 x U-legs (legs = footing thickness - 2 x cover; secondary mat reduced by 1.25 dia), matching the reference BBS; verify before fabrication."
     )
     assumptions.append("Bar counts = floor((distribution span - 2 x cover) / spacing) + 1; spacing assumed to start at cover.")
-    if not top_long and not top_short:
-        assumptions.append("No top reinforcement is specified for this footing in the schedule; none shown.")
+    top_tokens = (raw_schedule["top_long"], raw_schedule["top_short"])
+    if all(is_none_token(tok) for tok in top_tokens):
+        assumptions.append("Top reinforcement is marked as none/not applicable in the schedule row.")
     if not bbs_pdf_rows:
         assumptions.append(
             "Bar mark numbers are not present in the supplied PDF; callouts show position tags (B1/B2) without BBS mark numbers."
@@ -203,6 +242,7 @@ def build_spec(pdf_path, prompt, member):
         "cover_mm": cover,
         "cover_source": cover_source,
         "cover_assumed": cover_assumed,
+        "raw_schedule": raw_schedule,
         "bottom_long": bottom_long,
         "bottom_short": bottom_short,
         "top_long": top_long,
@@ -238,27 +278,154 @@ def _backup_original(path):
 def _verify_dxf(path, block_name):
     doc = ezdxf.readfile(str(path))
     msp = doc.modelspace()
-    inserts = [e for e in msp.query("INSERT") if e.dxf.name == block_name]
+    template_block = doc.blocks.get(block_name) if block_name in doc.blocks else None
+    template_entity_count = len(template_block) if template_block is not None else 0
     block_layers = []
-    if block_name in doc.blocks:
+    if template_block is not None:
         block_layers = sorted({
-            str(e.dxf.get("layer", "")) for e in doc.blocks.get(block_name)
+            str(e.dxf.get("layer", "")) for e in template_block
             if e.dxf.get("layer")
         })
     auditor = doc.audit()
     return {
         "readable": True,
         "modelspace_entities": len(msp),
-        "insert_present": len(inserts) >= 1,
-        "insert_position": [round(inserts[0].dxf.insert.x, 3), round(inserts[0].dxf.insert.y, 3)] if inserts else None,
-        "insert_layers": sorted({str(e.dxf.layer) for e in inserts}),
+        "template_present": template_entity_count > 0,
+        "template_entity_count": template_entity_count,
         "block_entity_layers": block_layers,
         "layer_count": len(doc.layers),
         "audit_errors": len(auditor.errors),
     }
 
 
-def process_request(pdf, drawing, prompt, member=None, position="auto", config_path=None):
+def _prepare_working_dxf(drawing, work, is_dwg):
+    """Return (readable_dxf_path, conv_in_or_None, repaired_input)."""
+    if is_dwg:
+        working_dxf = work / "source.dxf"
+        conv_in = dwg_to_dxf(drawing, working_dxf)
+        readable = working_dxf
+        repaired = False
+        try:
+            ezdxf.readfile(str(readable))
+        except Exception:
+            repaired_path = work / "source_repaired.dxf"
+            repair(str(readable), repaired_path, work / "repair_report.json")
+            readable = repaired_path
+            repaired = True
+        return readable, conv_in, repaired
+    readable = drawing
+    repaired = False
+    try:
+        ezdxf.readfile(str(readable))
+    except Exception:
+        repaired_path = work / "source_repaired.dxf"
+        repair(str(readable), repaired_path, work / "repair_report.json")
+        readable = repaired_path
+        repaired = True
+    return readable, None, repaired
+
+
+def _inspect_drawing_path(readable, member, spec):
+    """Read-only inspection of drawing data needed for template/readiness checks."""
+    info = {
+        "inspection_ok": False,
+        "footing_found": False,
+        "found_label": None,
+        "label_layer": None,
+        "label_height": None,
+        "footing_rect": None,
+        "footing_layer": None,
+        "footing_source": None,
+        "drawing_scale": None,
+        "footing_error": None,
+        "column": None,
+        "column_rect_on_drawing": None,
+        "level_info": {"tof": None, "thickness_note": None, "source": None},
+        "errors": [],
+    }
+    try:
+        doc = ezdxf.readfile(str(readable))
+        msp = doc.modelspace()
+    except Exception as exc:
+        msg = f"Could not read drawing for inspection: {exc}"
+        info["errors"].append(msg)
+        info["footing_error"] = msg
+        return info
+    info["inspection_ok"] = True
+
+    geo = spec.get("geometry") or {}
+    W, L = geo.get("width_mm"), geo.get("length_mm")
+    dims = (float(W), float(L)) if (W and L) else None
+    found = None
+    try:
+        found = find_member_geometry(msp, member, dims)
+    except Exception as exc:
+        info["footing_error"] = str(exc)
+
+    if found:
+        rect = found["rect"]
+        info.update({
+            "footing_found": True,
+            "found_label": found.get("text"),
+            "label_layer": found.get("label_layer"),
+            "label_height": round(float(found.get("label_height") or 0.0), 3),
+            "footing_rect": [round(float(v), 2) for v in rect],
+            "footing_layer": found.get("layer"),
+            "footing_source": found.get("rect_source"),
+        })
+        if dims and W and L:
+            fx = float(rect[2]) - float(rect[0])
+            fy = float(rect[3]) - float(rect[1])
+            if fx > 0 and fy > 0:
+                scale_w = fx / float(W)
+                scale_h = fy / float(L)
+                info["drawing_scale"] = round((scale_w + scale_h) / 2.0, 6)
+                try:
+                    col_model = find_column_rect(msp, rect)
+                except Exception as exc:
+                    col_model = None
+                    info["errors"].append(f"Column inspection failed: {exc}")
+                if col_model:
+                    info["column_rect_on_drawing"] = [round(float(v), 2) for v in col_model]
+                    info["column"] = {
+                        "source": "existing drawing column outline inside footing",
+                        "rect_on_drawing": info["column_rect_on_drawing"],
+                        "width_mm": round((float(col_model[2]) - float(col_model[0])) / fx * float(W), 2),
+                        "length_mm": round((float(col_model[3]) - float(col_model[1])) / fy * float(L), 2),
+                        "offset_from_left_mm": round((float(col_model[0]) - float(rect[0])) / fx * float(W), 2),
+                        "offset_from_bottom_mm": round((float(col_model[1]) - float(rect[1])) / fy * float(L), 2),
+                    }
+
+    try:
+        info["level_info"] = find_level_info(msp, member, spec)
+    except Exception as exc:
+        info["errors"].append(f"Level inspection failed: {exc}")
+    return info
+
+
+def _base_summary_fields(pdf, drawing, config_file, spec, readiness):
+    return {
+        "member": spec["member"],
+        "pdf": str(pdf),
+        "drawing": str(drawing),
+        "config": str(config_file),
+        "geometry_mm": spec["geometry"],
+        "cover_mm": spec.get("cover_mm"),
+        "cover_source": spec.get("cover_source"),
+        "cover_assumed": spec.get("cover_assumed", False),
+        "detail_options": spec.get("options"),
+        "ready_to_build_template": readiness["ready_to_build_template"],
+        "ready_to_draw_manually": readiness["ready_to_draw_manually"],
+        "missing_data": readiness["missing_data"],
+        "missing_required_for_template": readiness["missing_required_for_template"],
+        "missing_required_for_manual_drawing": readiness["missing_required_for_manual_drawing"],
+        "optional_missing": readiness["optional_missing"],
+        "readiness_items": readiness["items"],
+        "assumptions": spec["assumptions"],
+    }
+
+
+def process_request(pdf, drawing, prompt, member=None, config_path=None):
     pdf = Path(pdf).expanduser().resolve()
     drawing = Path(drawing).expanduser().resolve()
     if not pdf.is_file():
@@ -276,31 +443,83 @@ def process_request(pdf, drawing, prompt, member=None, position="auto", config_p
             "Could not identify the member in the prompt. Mention a member such as F1, F2, F3..."
         )
 
+    # Read config first: both layer standard and build_template flag come from config.md.
+    layer_config, config_file = load_layer_config(config_path)
+    build_template = build_template_enabled(layer_config)
+
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     work = PROJECT_ROOT / ".tmp" / "requests" / f"{drawing.stem}-{member}-{stamp}"
     work.mkdir(parents=True, exist_ok=True)
     spec = build_spec(pdf, prompt, member)
     (work / "spec.json").write_text(safe_json(spec), encoding="utf-8")
 
-    original_backup = _backup_original(drawing)
     is_dwg = drawing.suffix.lower() == ".dwg"
+    readable, conv_in, repaired = _prepare_working_dxf(drawing, work, is_dwg)
+    drawing_info = _inspect_drawing_path(readable, member, spec)
+    (work / "drawing_inspection.json").write_text(safe_json(drawing_info), encoding="utf-8")
+
+    readiness = assess_readiness(spec, drawing_info)
+    (work / "readiness.json").write_text(safe_json(readiness), encoding="utf-8")
+    base = _base_summary_fields(pdf, drawing, config_file, spec, readiness)
     warnings = []
 
+    # ---------------- Manual drawing brief mode (default when flag is false) ----------------
+    if not build_template:
+        brief, _md = save_manual_brief(
+            work, member, spec, readiness, drawing_info, layer_config, pdf, drawing
+        )
+        summary = {
+            "ok": True,
+            "status": "manual_brief_generated",
+            "mode": "manual_brief",
+            "build_template": False,
+            "drawing_modified": False,
+            "template_built": False,
+            "drawing_inspection": drawing_info,
+            "manual_brief_path": str(work / "manual_brief.md"),
+            "manual_brief_json": str(work / "manual_brief.json"),
+            "manual_brief": brief,
+            "warnings": warnings,
+            "work_dir": str(work),
+            **base,
+        }
+        (work / "summary.json").write_text(
+            safe_json({"summary": summary, "readiness": readiness, "drawing_inspection": drawing_info}),
+            encoding="utf-8",
+        )
+        return summary
+
+    # ---------------- Template build mode: stop before editing if data is missing ----------------
+    if not readiness["ready_to_build_template"]:
+        missing_labels = [i["label"] for i in readiness["missing_required_for_template"]]
+        summary = {
+            "ok": False,
+            "status": "blocked_missing_data",
+            "mode": "template_build",
+            "build_template": True,
+            "drawing_modified": False,
+            "template_built": False,
+            "message": (
+                "Template creation was stopped before editing the drawing. Missing required data: "
+                + "; ".join(missing_labels)
+            ),
+            "drawing_inspection": drawing_info,
+            "warnings": warnings,
+            "work_dir": str(work),
+            **base,
+        }
+        (work / "summary.json").write_text(
+            safe_json({"summary": summary, "readiness": readiness, "drawing_inspection": drawing_info}),
+            encoding="utf-8",
+        )
+        return summary
+
+    original_backup = _backup_original(drawing)
+
     if is_dwg:
-        working_dxf = work / "source.dxf"
-        conv_in = dwg_to_dxf(drawing, working_dxf)
-        readable = working_dxf
-        repaired = False
-        try:
-            ezdxf.readfile(str(readable))
-        except Exception:
-            repaired_path = work / "source_repaired.dxf"
-            repair(str(readable), repaired_path, work / "repair_report.json")
-            readable = repaired_path
-            repaired = True
-        update_report = update_drawing(readable, member, spec, position, work / "update_report.json", config_path)
-        if not update_report.get("insert_present_after_reload"):
-            raise RuntimeError("Detail block insert was not found after saving the working DXF.")
+        update_report = update_drawing(readable, member, spec, work / "update_report.json", config_path)
+        if not update_report.get("template_present_after_reload"):
+            raise RuntimeError("Detail template block was not found after saving the working DXF.")
         block_name = update_report["block"]
         # Write the edited DXF back over the original DWG.
         conv_out = dxf_to_dwg(readable, drawing, version=conv_in.get("version"))
@@ -308,15 +527,20 @@ def process_request(pdf, drawing, prompt, member=None, position="auto", config_p
         verify_dxf = work / "verify.dxf"
         conv_verify = dwg_to_dxf(drawing, verify_dxf)
         verified = _verify_dxf(verify_dxf, block_name)
-        if not verified.get("insert_present"):
+        if not verified.get("template_present"):
             shutil.copy2(original_backup, drawing)
             raise RuntimeError(
-                "DWG verification failed (detail block missing after round trip); original DWG was restored from backup."
+                "DWG verification failed (detail template block missing after round trip); original DWG was restored from backup."
             )
         if verified.get("modelspace_entities") != update_report.get("modelspace_entities_after"):
             warnings.append(
                 "DWG round-trip entity count differs: edited DXF "
                 f"{update_report.get('modelspace_entities_after')} vs verified DWG {verified.get('modelspace_entities')}"
+            )
+        if verified.get("template_entity_count") != update_report.get("template_entity_count"):
+            warnings.append(
+                "DWG round-trip template entity count differs: edited DXF "
+                f"{update_report.get('template_entity_count')} vs verified DWG {verified.get('template_entity_count')}"
             )
         if verified.get("modelspace_entities") == 0:
             warnings.append("Verified DWG has an empty model space; review before using.")
@@ -332,23 +556,14 @@ def process_request(pdf, drawing, prompt, member=None, position="auto", config_p
             "original_backup": str(original_backup),
         }
     else:
-        readable = drawing
-        repaired = False
-        try:
-            ezdxf.readfile(str(readable))
-        except Exception:
-            repaired_path = work / "source_repaired.dxf"
-            repair(str(readable), repaired_path, work / "repair_report.json")
-            readable = repaired_path
-            repaired = True
-        update_report = update_drawing(readable, member, spec, position, work / "update_report.json", config_path)
+        update_report = update_drawing(readable, member, spec, work / "update_report.json", config_path)
         if repaired:
             shutil.copy2(readable, drawing)
         block_name = update_report["block"]
         verified = _verify_dxf(drawing, block_name)
-        if not verified.get("insert_present"):
+        if not verified.get("template_present"):
             shutil.copy2(original_backup, drawing)
-            raise RuntimeError("Saved DXF verification failed (detail block missing); original DXF was restored.")
+            raise RuntimeError("Saved DXF verification failed (detail template block missing); original DXF was restored.")
         report = {
             "drawing": str(drawing),
             "drawing_format": "dxf",
@@ -359,35 +574,33 @@ def process_request(pdf, drawing, prompt, member=None, position="auto", config_p
         }
 
     ok = bool(
-        report["update"].get("layer_config")
-        and report["update"].get("insert_present_after_reload")
+        readiness["ready_to_build_template"]
+        and report["update"].get("layer_config")
+        and report["update"].get("template_present_after_reload")
         and report["update"].get("audit_errors", 0) == 0
+        and not report["update"].get("added_handles")
         and not report["update"].get("removed_handles")
-        and report["verification"].get("insert_present")
+        and report["verification"].get("template_present")
         and report["verification"].get("audit_errors", 0) == 0
     )
     summary = {
         "ok": ok,
-        "member": member,
-        "pdf": str(pdf),
-        "drawing": str(drawing),
+        "status": "template_built" if ok else "template_verification_failed",
+        "mode": "template_build",
+        "build_template": True,
+        "drawing_modified": True,
+        "template_built": bool(update_report.get("template_present_after_reload")),
         "original_backup": str(original_backup),
-        "geometry_mm": spec["geometry"],
-        "cover_mm": spec["cover_mm"],
-        "cover_assumed": spec["cover_assumed"],
-        "detail_options": spec.get("options"),
         "column_source": report["update"].get("column_source"),
         "level_info": report["update"].get("level_info"),
         "bars": {
             k: {kk: spec[k][kk] for kk in ("mark", "dia_mm", "spacing_mm", "count", "cut_length_mm", "weight_kg", "direction")}
             for k in ("bottom_long", "bottom_short", "top_long", "top_short") if spec.get(k)
         },
-        "detail_block": report["update"]["block"],
-        "insert": report["update"]["insert"],
-        "placement": report["update"]["placement"],
-        "placement_direction": report["update"].get("placement_direction"),
-        "placement_gap": report["update"].get("placement_gap"),
-        "placement_collisions": report["update"].get("placement_collisions"),
+        "template_block": report["update"]["block"],
+        "template_only": True,
+        "template_present_after_reload": report["update"].get("template_present_after_reload"),
+        "template_entity_count": report["update"].get("template_entity_count"),
         "footing_rect": report["update"]["footing_rect"],
         "footing_layer": report["update"]["footing_layer"],
         "drawing_scale": report["update"]["drawing_scale"],
@@ -403,11 +616,14 @@ def process_request(pdf, drawing, prompt, member=None, position="auto", config_p
         "layers_removed": report["update"].get("layers_removed", []),
         "layer_warnings": report["update"].get("layer_warnings", []),
         "block_entity_layers_verified": report["verification"].get("block_entity_layers", []),
-        "assumptions": spec["assumptions"],
         "warnings": warnings,
         "work_dir": str(work),
+        **base,
     }
-    (work / "summary.json").write_text(safe_json(report | {"summary": summary}), encoding="utf-8")
+    (work / "summary.json").write_text(
+        safe_json({"summary": summary, "readiness": readiness, "drawing_inspection": drawing_info} | report),
+        encoding="utf-8",
+    )
     return summary
 
 
@@ -418,7 +634,6 @@ def main():
     ap.add_argument("--drawing", default=None)
     ap.add_argument("--prompt", default="")
     ap.add_argument("--member", default=None)
-    ap.add_argument("--position", default="auto")
     ap.add_argument("--config", default=None, help="Path to layer config.md (default: project config.md)")
     args = ap.parse_args()
 
@@ -435,7 +650,7 @@ def main():
     if not pdf or not drawing:
         raise SystemExit("Provide --pdf and --drawing, or --raw with both paths in the message.")
 
-    summary = process_request(pdf, drawing, prompt, args.member, args.position, args.config)
+    summary = process_request(pdf, drawing, prompt, args.member, args.config)
     print(json.dumps(summary, indent=2))
     raise SystemExit(0 if summary["ok"] else 1)
 

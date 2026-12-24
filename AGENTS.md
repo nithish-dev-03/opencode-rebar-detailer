@@ -1,11 +1,13 @@
 # AutoCAD Automation Project Instructions
 
-This project updates an EXISTING DXF or DWG drawing in place with a reinforcement detail grouped next to the requested footing.
+This project updates an EXISTING DXF or DWG drawing in place with a reinforcement detail
+template block definition for the requested footing. No block reference/INSERT is created
+or pasted into modelspace.
 
 ## Inputs from the user
 - A PDF path (e.g. a structural/general arrangement PDF containing the Foundation Schedule).
 - An existing drawing path: `.dwg` or `.dxf` (e.g. the current footing/column starters layout).
-- A natural-language prompt that names the member (e.g. "add the detailed reinforcement diagram for F1 near its footing plan").
+- A natural-language prompt that names the member (e.g. "create the detailed reinforcement template for F1").
 
 ## Layer standard — mandatory before drawing or updating anything
 - Read and follow `config.md` (project root). It is generated from the screenshot standard
@@ -13,18 +15,36 @@ This project updates an EXISTING DXF or DWG drawing in place with a reinforcemen
   `.opencode/tools/layer_config.py` at the start of every edit.
 - Every drawn entity must use the mapped layer from the **Object → Layer mapping** in `config.md`
   (e.g. concrete outlines → `Conc. Out line`, scheduled bars → `REBARS`, leaders → `Leader Lines`,
-  title → `Text 5.0mm`, body/table text and schedule frame → `Text 2.5mm`, section concrete hatch → `Hatch`,
-  block reference → `REBARS`). Never create ad-hoc layers such as `REBAR_DETAIL_<member>` or `_TOP`.
+  title → `Text 5.0mm`, body/table text and schedule frame → `Text 2.5mm`, section concrete hatch → `Hatch`).
+  The template block is a block definition only; no INSERT/block reference is created.
+  Never create ad-hoc layers such as `REBAR_DETAIL_<member>` or `_TOP`.
 - If a mapped layer already exists in the drawing, reuse its exact name and do NOT change its color/linetype
   (report differences as warnings). If missing, create it from the Color/ACI + Line Type in `config.md`
   (first row is the default for `UNSCHEDULEDREBARS`; linetype fallback is `Continuous` with a warning).
 - If `config.md` is missing or invalid, stop — do not draw or update anything.
 
 ## Workflow
+- The `build_template` flag under **Workflow settings** in `config.md` controls the mode:
+  - `false` (default): run the pre-build readiness check and generate a detailed manual
+    drawing brief for a junior civil engineer. Do NOT modify the drawing and do NOT build
+    a template.
+  - `true`: run the pre-build readiness check first. If any required data is missing,
+    stop before touching the drawing and state exactly what data is missing and how to
+    supply it. Only when readiness passes, create/update the template block definition.
+- Never fabricate missing values. Cover has no default; spacing has no default; the
+  column must come from the drawing's COL/S-COLS outline (no proportional default);
+  missing top-bar cells must be confirmed, not assumed to be none; missing levels/BBS
+  marks remain absent and are flagged.
 - Run `python3 .opencode/tools/request_pipeline.py --raw "<exact user message>"`.
-- Never create a new DXF/DWG deliverable and never modify files other than the supplied drawing. The supplied drawing is updated in place; the original is backed up under `.tmp/backups/`.
-- Only the requested member's `REBAR_DETAIL_<member>` block and its block reference are added/updated. All other entities must stay untouched (`removed_handles` empty).
-- Place the detail block adjacent to the detected footing (not elsewhere on the sheet), grouped as one block on the configured standard layers.
+- Never create a new DXF/DWG deliverable and never modify files other than the supplied drawing. In template mode the supplied drawing is updated in place and the original is backed up under `.tmp/backups/`.
+- Only the requested member's `REBAR_DETAIL_<member>` block definition is added/updated.
+  No block reference/INSERT is created, moved, or removed. All modelspace entities must stay
+  untouched (`added_handles` and `removed_handles` empty).
+- Save the detail as an embedded template block inside the supplied drawing; do not paste or
+  insert a block reference anywhere on the sheet.
+- Manual mode writes `spec.json`, `readiness.json`, `drawing_inspection.json`,
+  `manual_brief.md` and `manual_brief.json` under `.tmp/requests/<work-dir>/` and leaves
+  the drawing untouched.
 
 ## Output style — default is diagram + dimensions only
 - Default output must match the `needed.png` / expected reference detail: **just the reinforcement
@@ -51,7 +71,13 @@ This project updates an EXISTING DXF or DWG drawing in place with a reinforcemen
   `config.md`), not exploded lines/text. Reuse existing mapped layers unchanged and report property
   warnings.
 - DWG files are converted with the ODA File Converter + Xvfb (installed under `~/.local/opt`), edited as DXF in `.tmp/`, and converted back over the same DWG; verify with a round-trip check.
-- If the PDF schedule, cover, or footprint is ambiguous/missing, flag it in `assumptions` and the final report; do not fabricate values.
-- Verify the report fields `detail_options` (what optional wording/BBS was requested), `column_source`,
-  `level_info`, `placement_collisions`, `layers_used` and `block_entity_layers_verified`.
+- If the PDF schedule, cover, column, footprint, or reinforcement data is ambiguous/missing, flag it in `missing_data` and the final report; never fabricate values or substitute defaults.
+- Verify the report fields `mode`, `build_template`, `ready_to_draw_manually`,
+  `ready_to_build_template`, `missing_data` (and `manual_brief_path` / `manual_brief` in manual
+  mode), `detail_options` (what optional wording/BBS was requested), `column_source`,
+  `level_info`, `template_only`, `template_present_after_reload`, `template_entity_count`,
+  `added_handles`, `removed_handles`, `layers_used` and `block_entity_layers_verified`.
+- In manual mode, give the user the complete detailed manual drawing brief (all confirmed
+  data, explicit missing-data list, layers, step-by-step plan/section instructions and QA
+  checklist) so a junior civil engineer can draw it without guessing.
 - Scratch files, specs, reports and backups go under `.tmp/`. Keep the project root clean.

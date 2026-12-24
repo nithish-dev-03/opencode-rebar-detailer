@@ -1,17 +1,21 @@
 # AutoCAD Rebar Automation
 
-Update **existing** AutoCAD `.dwg` or `.dxf` drawings **in place** with standardized footing reinforcement details extracted from structural PDF schedules. Designed to work both as a standalone Python CLI and directly inside **OpenCode** via the `/detail-reinforcement` command.
+Update **existing** AutoCAD `.dwg` or `.dxf` drawings **in place** by saving standardized footing reinforcement detail **template blocks** (`REBAR_DETAIL_<member>`) extracted from structural PDF schedules. No block reference/INSERT is created or pasted; insert the template block manually from AutoCAD when needed. Designed to work both as a standalone Python CLI and directly inside **OpenCode** via the `/detail-reinforcement` command.
 
 > **Engineering Notice:** Generated details are intended to assist CAD drafting and must be reviewed and approved by a qualified structural engineer before construction. Ambiguous or missing schedule data (such as cover or hook assumptions) is explicitly flagged in the JSON report instead of fabricated.
 
 ## Features
 
-- **In-place drawing updates** — edits only the requested member's `REBAR_DETAIL_<member>` block and its block reference; all other entities remain untouched (`removed_handles` stays empty).
+- **Workflow switch (`build_template` in `config.md`)** — controls the pre-build stage:
+  - `false` (default): do not edit the drawing; produce a detailed junior-engineer manual drawing brief (confirmed dimensions/reinforcement, missing-data flags, layer table, step-by-step plan/section instructions and QA checklist).
+  - `true`: run the data-readiness check first, then build/update the embedded template only if every required value is available; otherwise stop without editing and report exactly what is missing.
+- **No fabricated defaults** — missing cover, bar spacing, column outline, top reinforcement status, levels or BBS marks are reported as missing instead of invented.
+- **In-place template updates** — edits only the requested member's `REBAR_DETAIL_<member>` block definition; no block reference/INSERT is created, moved, or removed, and all modelspace entities remain untouched (`added_handles` and `removed_handles` stay empty).
 - **Automatic backups & verification** — backs up the original drawing under `.tmp/backups/`, runs DXF audit checks, and verifies DWG round-trip reloads.
 - **Native DWG & DXF support** — converts `.dwg` ↔ `.dxf` automatically via **ODA File Converter** + **Xvfb** (headlessly on Linux) and writes back over the same `.dwg` path.
 - **PDF schedule extraction** — parses Foundation Schedule data and BBS bar marks (when present) using `pdftotext -layout` with `pypdf` fallback.
 - **Enforced CAD layer standard** — reads `config.md` before every edit via `layer_config.py`. Reuses existing mapped layers without modifying their color/linetype (reporting mismatches as warnings) and never creates ad-hoc entity layers like `REBAR_DETAIL_F1`.
-- **Smart footing-adjacent placement** — locates the target footing in the drawing and places the grouped detail block right next to it with collision checking (`placement_collisions`).
+- **Template-only output** — saves the grouped detail as an embedded `REBAR_DETAIL_<member>` block definition for manual insertion in AutoCAD; the placement/collision/INSERT functionality is intentionally removed.
 - **Clean, prompt-gated output** — defaults to **diagram + real `DIMENSION` entities only** (plan + section). Notes, assumptions, subtitles, and BBS tables are added only when explicitly requested in the prompt.
 
 ## Project Structure
@@ -32,10 +36,11 @@ Update **existing** AutoCAD `.dwg` or `.dxf` drawings **in place** with standard
         ├── request_pipeline.py             # End-to-end pipeline (PDF + drawing + prompt → in-place update)
         ├── resolve_request.py              # Parses a raw message into PDF path, drawing path, and prompt
         ├── extract_inputs.py               # Extracts text and foundation schedule specs from PDFs
-        ├── layer_config.py                 # Loads and enforces layer mappings from config.md
+        ├── detail_readiness.py             # Pre-build readiness checks + junior-engineer manual drawing brief
+        ├── layer_config.py                 # Loads and enforces layer mappings and workflow settings from config.md
         ├── convert_dwg.py                  # DWG ↔ DXF conversion via ODA File Converter + Xvfb
         ├── repair_structural_dxf.py        # Structural DXF cleanup/repair helper
-        └── update_existing_reinforcement.py # Builds and places the grouped detail block
+        └── update_existing_reinforcement.py # Builds and saves the template-only detail block definition
 ```
 
 Runtime artifacts (`.tmp/backups/`, `.tmp/conversion/`, `.tmp/requests/`) are created automatically under `.tmp/` and excluded via `.gitignore`.
@@ -83,7 +88,7 @@ Pass the host directory containing your PDF and drawing via `WORK_DIR` (updated 
 WORK_DIR=/path/to/your/drawings docker compose run --rm rebar-pipeline \
   --pdf /data/schedule.pdf \
   --drawing /data/footings.dwg \
-  --prompt "add the detailed reinforcement diagram for F1 near its footing plan"
+  --prompt "create the detailed reinforcement template for F1"
 ```
 
 ### Run with `docker run`
@@ -96,7 +101,7 @@ docker run --rm \
   autocad-rebar-automation \
   --pdf /data/schedule.pdf \
   --drawing /data/footings.dxf \
-  --prompt "add the detailed reinforcement diagram for F1 near its footing plan"
+  --prompt "create the detailed reinforcement template for F1"
 
 # DWG (mount host ODA File Converter read-only)
 docker run --rm \
@@ -106,7 +111,7 @@ docker run --rm \
   autocad-rebar-automation \
   --pdf /data/schedule.pdf \
   --drawing /data/footings.dwg \
-  --prompt "add the detailed reinforcement diagram for F1 near its footing plan"
+  --prompt "create the detailed reinforcement template for F1"
 ```
 
 To keep host file ownership on updated drawings and `.tmp/` reports, add `--user "$(id -u):$(id -g)"` (compose: `user: "${UID:-1000}:${GID:-1000}"`).
@@ -119,13 +124,18 @@ docker compose run --rm --entrypoint python3 rebar-pipeline .opencode/tools/laye
 
 ## Usage
 
+> **Mode note:** `build_template = false` is the default in `config.md`, so the commands below
+> generate a manual drawing brief and leave the drawing untouched. Set `build_template = true`
+> in `config.md` when you want the pipeline to create/update the embedded template (it will still
+> stop before editing if any required data is missing).
+
 ### Option 1: Direct CLI (raw message)
 
 Pass the PDF path, existing drawing path, and natural-language prompt in one message:
 
 ```bash
 python3 .opencode/tools/request_pipeline.py \
-  --raw '"/path/to/schedule.pdf" "/path/to/footings.dwg" add the detailed reinforcement diagram for F1 near its footing plan'
+  --raw '"/path/to/schedule.pdf" "/path/to/footings.dwg" create the detailed reinforcement template for F1'
 ```
 
 ### Option 2: Direct CLI (explicit flags)
@@ -134,9 +144,8 @@ python3 .opencode/tools/request_pipeline.py \
 python3 .opencode/tools/request_pipeline.py \
   --pdf /path/to/schedule.pdf \
   --drawing /path/to/footings.dwg \
-  --prompt "add the detailed reinforcement diagram for F1 near its footing plan" \
+  --prompt "create the detailed reinforcement template for F1" \
   --member F1 \
-  --position auto \
   --config config.md
 ```
 
@@ -145,12 +154,12 @@ python3 .opencode/tools/request_pipeline.py \
 Use the registered slash command:
 
 ```text
-/detail-reinforcement "/path/to/schedule.pdf" "/path/to/footings.dwg" add the detailed reinforcement diagram for F1 near its footing plan
+/detail-reinforcement "/path/to/schedule.pdf" "/path/to/footings.dwg" create the detailed reinforcement template for F1
 ```
 
 ## Output Style & Prompt-Gated Options
 
-By default, the generated `REBAR_DETAIL_<member>` block contains **the reinforcement diagram and dimensions only**:
+By default, the generated `REBAR_DETAIL_<member>` block definition (embedded template) contains **the reinforcement diagram and dimensions only**. No block reference is inserted; use AutoCAD's block insert command to place `REBAR_DETAIL_<member>` if you want it on the sheet.
 
 - **Plan view**: concrete outline, cover offset line, detected column outline + hatch, representative schematic bars with hooks/dots, real DXF `DIMENSION` entities (on the `DIM` layer), elevation/T.O.F marker (when present in the drawing or prompt), bar call-outs with underlined leaders, compact U-bar shape sketches, section marks, title, and scale.
 - **Section view**: concrete outline, column stub, U-bars + transverse bar dots, thickness/width/column `DIMENSION` entities, cover annotation, T.O.F marker (when a value exists), bar call-outs, title, and scale.
@@ -165,15 +174,29 @@ Optional elements are **off by default** and enabled only when your prompt asks 
 | Bar Bending Schedule (BBS) table | `BBS`, `bar bending schedule`, `bending schedule`, `bar schedule` |
 | Plan-only output (skip section) | `plan only`, `no section` |
 
-## Layer Configuration (`config.md`)
+## Layer & Workflow Configuration (`config.md`)
 
-All entity layers are governed by `config.md`:
+All entity layers and the workflow mode are governed by `config.md`:
 
 - **Existing mapped layer found** (case/punctuation-insensitive, including aliases in `Also matches`): reused verbatim without altering its color or linetype. Property differences are logged under `layer_warnings`.
 - **Mapped layer missing**: created with the Color/ACI and Line Type specified in `config.md`. Unavailable linetypes fall back to `Continuous` with a warning.
 - **Missing or invalid `config.md`**: execution stops before touching any drawing.
 
-Inspect the active layer mapping at any time:
+### `build_template` flag
+
+Under **Workflow settings** in `config.md`:
+
+```markdown
+| Setting | Value | Description |
+| --- | --- | --- |
+| build_template | false | true = check data then build template if complete; false = manual drawing brief only |
+```
+
+- **`false` (manual mode, default):** the drawing is not modified and no backup is written. The pipeline writes `manual_brief.md` / `manual_brief.json` under `.tmp/requests/<work-dir>/`, containing all confirmed data, a prominent missing-data list, the standard layer table, step-by-step plan and section drawing instructions with real dimensions/values, derived assumptions, and a QA checklist for a junior civil engineer. The JSON summary also embeds the structured `manual_brief`.
+- **`true` (template mode):** the pre-build readiness stage runs first. Required data = footing width/length/thickness, cover, bottom reinforcement (both directions, diameter + spacing), top reinforcement (provided or explicitly marked none in schedule), column outline inside the footing in the drawing, and target footing label/footprint. If anything required is missing, the drawing is not edited; the summary returns `status: "blocked_missing_data"`, `ok: false`, and `missing_data` / `missing_required_for_template` with instructions. Only when complete does it create/update the template block definition.
+- **Never fabricated:** missing cover, spacing, column defaults, mismatched bar tokens, absent top-bar directions, T.O.F levels or BBS marks are flagged rather than guessed.
+
+Inspect the active layer mapping and flag at any time:
 
 ```bash
 python3 .opencode/tools/layer_config.py
@@ -195,13 +218,13 @@ Each helper script under `.opencode/tools/` can also be run individually for deb
 
 After each run, inspect the JSON summary (also saved under `.tmp/requests/<run-dir>/summary.json`):
 
-- `ok`: `true`
-- `removed_handles`: `[]` (no unrelated entities deleted)
-- `audit_errors`: `0`
-- `placement`: `near-member` with `placement_collisions: 0`
+- `ok`: `true` (manual brief generated or template built successfully); `false` when template mode is blocked by missing data or verification fails
+- `mode`: `manual_brief` or `template_build`; `build_template`: matches `config.md`; `status`: `manual_brief_generated` / `blocked_missing_data` / `template_built` / `template_verification_failed`
+- `ready_to_draw_manually` and `ready_to_build_template`: readiness flags
+- `missing_data`: every missing/unconfirmed value with label, reason, how to supply, severity and block flags; in manual mode read `manual_brief_path` (`manual_brief.md`)
+- In template mode: `template_only`: `true`; `template_present_after_reload`: `true`; `template_entity_count`: greater than 0; `added_handles`: `[]` and `removed_handles`: `[]` (no modelspace entity created, moved, or removed); `audit_errors`: `0`; `original_backup` points to the untouched pre-edit copy under `.tmp/backups/`
 - `layers_used` and `block_entity_layers_verified`: contain only mapped standard layers from `config.md`
 - `detail_options`, `column_source`, `level_info`, `layer_warnings`, and `assumptions`: reviewed for any flagged defaults or ambiguities
-- `original_backup`: points to the untouched pre-edit copy under `.tmp/backups/`
 
 ## Git Hygiene
 

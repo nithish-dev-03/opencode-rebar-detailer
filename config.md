@@ -7,6 +7,12 @@ the tools read this file** (`.opencode/tools/layer_config.py`). Every drawn obje
 placed on the layer mapped under **Object → Layer mapping** below; do not create ad-hoc
 layers (such as `REBAR_DETAIL_<member>` or `_TOP` layers) for entities.
 
+## Workflow settings
+
+| Setting | Value | Description |
+| --- | --- | --- |
+| build_template | false | Set to true: run the data-readiness check, then build/update the embedded REBAR_DETAIL_<member> block only if every required value is available. Set to false: do not edit the drawing; generate a detailed manual drawing brief with every missing value clearly flagged. |
+
 ## Rules
 
 1. If a mapped layer already exists in the target drawing, reuse its exact layer name
@@ -19,9 +25,18 @@ layers (such as `REBAR_DETAIL_<member>` or `_TOP` layers) for entities.
 3. For `UNSCHEDULEDREBARS`, the four rows below are allowed variants of the same layer
    (a drawing can define only one). When creating it fresh, use the first row
    (`cyan` / `DOT`).
-4. The detail block **name** may remain `REBAR_DETAIL_<member>`, but its block reference is
-   inserted on the mapped `detail_block_insert` layer and its contents are drawn on the
-   mapped standard layers.
+4. The detail block **name** may remain `REBAR_DETAIL_<member>`; it is saved as an
+   embedded block definition (template) whose contents are drawn on the mapped
+   standard layers. Do not create or move a block reference/INSERT for it.
+5. **Workflow flag (`build_template` under Workflow settings):**
+   - `true`: run the pre-build data-readiness check first; build/update the template
+     only when every required value is present. If any required value is missing,
+     stop before editing the drawing and list exactly what is missing.
+   - `false`: do not modify the drawing; generate a detailed manual drawing brief
+     (with step-by-step plan/section instructions, layer table, reinforcement data
+     and every missing value clearly flagged).
+   - Never fill missing values with guessed defaults (cover, column, spacing, top
+     bars, levels, BBS marks, etc.). State what is missing and how to supply it.
 
 ## Layer table
 
@@ -92,4 +107,3 @@ Notes:
 | rev_cloud | Rev Cloud | Revision clouds |
 | match_line | Match line | Match lines |
 | cj | CJ | Construction joints |
-| detail_block_insert | REBARS | Layer for the `REBAR_DETAIL_<member>` block reference |
