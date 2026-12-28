@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opencode-rebar-detailer.local/schemas/artifacts/verification-report.schema.json",
+  "title": "Verification Report Artifact Data",
+  "type": "object",
+  "required": [
+    "source_drawing_hash",
+    "output_drawing_hash",
+    "output_readable",
+    "entity_checks",
+    "layer_checks",
+    "unsupported_entities",
+    "skipped_entities",
+    "source_preservation_checks",
+    "verification_warnings",
+    "cad_integrity_status",
+    "engineering_approval_status"
+  ],
+  "properties": {
+    "source_drawing_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "output_drawing_hash": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+    "output_readable": { "type": "boolean" },
+    "entity_checks": { "type": "object" },
+    "layer_checks": { "type": "object" },
+    "unsupported_entities": { "type": "array" },
+    "skipped_entities": { "type": "array" },
+    "source_preservation_checks": { "type": "object" },
+    "verification_warnings": { "type": "array", "items": { "type": "string" } },
+    "cad_integrity_status": { "type": "string", "enum": ["PASSED", "PASSED_WITH_WARNINGS", "FAILED"] },
+    "engineering_approval_status": { "type": "string", "const": "NOT_CERTIFIED_REQUIRES_ENGINEER_REVIEW" }
+  }
+}

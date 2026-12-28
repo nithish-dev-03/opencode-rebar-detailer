@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opencode-rebar-detailer.local/schemas/artifacts/repair-report.schema.json",
+  "title": "Repair Report Artifact Data",
+  "type": "object",
+  "required": [
+    "source_file",
+    "output_file",
+    "original_sha256",
+    "output_sha256",
+    "repair_actions",
+    "unsupported_entities",
+    "skipped_entities",
+    "warnings",
+    "source_preserved"
+  ],
+  "properties": {
+    "source_file": { "type": "string", "minLength": 1 },
+    "output_file": { "type": ["string", "null"] },
+    "original_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "output_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+    "repair_actions": { "type": "array" },
+    "unsupported_entities": { "type": "array" },
+    "skipped_entities": { "type": "array" },
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "source_preserved": { "type": "boolean" }
+  }
+}

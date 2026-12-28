@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opencode-rebar-detailer.local/schemas/common/artifact-envelope.schema.json",
+  "title": "Common Artifact Envelope",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "artifact_type",
+    "artifact_id",
+    "job_id",
+    "agent",
+    "stage",
+    "status",
+    "created_at",
+    "summary",
+    "source_references",
+    "issues",
+    "requires_human_review",
+    "data"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "artifact_type": {
+      "type": "string",
+      "enum": ["document_extraction", "cad_inspection", "repair_report", "verification_report"]
+    },
+    "artifact_id": { "type": "string", "minLength": 1 },
+    "job_id": { "type": "string", "minLength": 1 },
+    "agent": {
+      "type": "string",
+      "enum": ["orchestrator", "document", "cad", "verification"]
+    },
+    "stage": { "type": "string", "minLength": 1 },
+    "status": {
+      "type": "string",
+      "enum": ["COMPLETED", "PARTIAL", "NEEDS_INPUT", "CONFLICT", "FAILED", "BLOCKED"]
+    },
+    "created_at": { "type": "string", "format": "date-time" },
+    "summary": { "type": "string", "minLength": 1 },
+    "source_references": {
+      "type": "array",
+      "items": { "$ref": "./source-reference.schema.json" }
+    },
+    "issues": {
+      "type": "array",
+      "items": { "$ref": "./issue.schema.json" }
+    },
+    "requires_human_review": { "type": "boolean" },
+    "data": { "type": "object" }
+  }
+}

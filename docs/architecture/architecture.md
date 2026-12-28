@@ -52,6 +52,7 @@ JOB ARTIFACTS (.tmp/jobs/<job_id>/)
 | CAD tools | `convert_dwg.py`, `layer_config.py`, `detail_readiness.py`, `repair_structural_dxf.py`, `update_existing_reinforcement.py` | Non-destructive repair service, split geometry matcher, separate output writer |
 | Pipeline & verification | `request_pipeline.py` (monolithic legacy) | Safe sequential CLI orchestration, artifact contract validators, independent verifier CLI |
 | Source safety foundation (Stage 1) | `file_integrity.py`, `job_manager.py`, `tests/test_file_integrity.py`, `tests/test_job_manager.py` | Wire guards into `request_pipeline.py` and legacy CAD/conversion/repair scripts |
+| Artifact contracts (Stage 2.1) | `schemas/common/*`, `schemas/artifacts/*`, `artifact_contracts.py`, `artifact_io.py`, `tests/test_artifact_contracts.py`, `tests/test_artifact_io.py` | Wire contract validators/IO into agents, extractors, verifier, and pipeline |
 
 ## Transitional Implementation Gaps (Pending Later Phase 4 Stages)
 
@@ -61,14 +62,20 @@ JOB ARTIFACTS (.tmp/jobs/<job_id>/)
 - Stage 1 / 1.1 / 1.2 automated tests (`tests/test_file_integrity.py`, `tests/test_job_manager.py`).
 - **Known limits:** POSIX `os.link()` is required for atomic no-overwrite publishing; `fcntl.flock` provides crash-safe locking on POSIX (`O_CREAT | O_EXCL` fallback outside POSIX can leave stale locks on hard crash); complete race-free protection across arbitrary external writers (ODA / `ezdxf.saveas`) is not achievable purely in portable Python.
 
+**Implemented in Phase 4 — Stage 2.1 (standalone; not yet wired into agents or legacy pipeline):**
+- Draft 2020-12 JSON Schemas under `schemas/common/` (`artifact-envelope`, `source-reference`, `issue`) and `schemas/artifacts/` (`document-extraction`, `cad-inspection`, `repair-report`, `verification-report`).
+- Stdlib-only strict contract validators and centralized enumerations in `.opencode/tools/artifact_contracts.py` (no silent coercion, timezone-aware ISO-8601 timestamps, `MISSING` cannot carry fabricated values, `INFERRED` never equals `APPROVED`, conflicts require >= 2 `source_references`, `verification_report` enforces `NOT_CERTIFIED_REQUIRES_ENGINEER_REVIEW`).
+- Safe JSON artifact reader/writer and CLI (`validate`, `inspect`, `write`) in `.opencode/tools/artifact_io.py`, reusing Stage 1 `file_integrity.py` and `job_manager.py` (validates before writing, confines writes to `.json` files in `artifacts/`, `reports/`, or `logs/`, blocks manifest/input/output/working overwrites and symlinks).
+- Unit tests in `tests/test_artifact_contracts.py` and `tests/test_artifact_io.py`.
+
 **Legacy overwrite risks still active (NOT yet refactored):**
 - `request_pipeline.py` (`dxf_to_dwg(..., drawing)` line 525, `shutil.copy2(readable, drawing)` line 561).
 - `convert_dwg.py` (line 144 copies to `dst` without `output != input` check).
 - `repair_structural_dxf.py` (lossy rebuild, hardcoded `doc.units = 4`, no `output != input` guard).
 - `update_existing_reinforcement.py` (line 1072 overwrites `drawing_path` directly).
 
-**Still pending (Phase 4 Stage 2+):**
-- Structured JSON artifact writer/reader CLIs (`document_result.json`, `cad_inspection.json`, `repair_report.json`, `verification_report.json`).
+**Still pending (Phase 4 Stage 2.2+):**
+- Wiring Stage 2.1 artifact contracts and IO into agents and pipeline orchestration.
 - Approval-record validation and invalidation when any bound hash changes.
 - PDF page-level provenance (`extract_inputs.py` currently reports total page count only).
 - Excel extraction (`openpyxl` is installed, extractor CLI not yet built).

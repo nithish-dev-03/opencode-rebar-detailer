@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opencode-rebar-detailer.local/schemas/artifacts/cad-inspection.schema.json",
+  "title": "CAD Inspection Artifact Data",
+  "type": "object",
+  "required": [
+    "source_drawing",
+    "file_format",
+    "dxf_version",
+    "units",
+    "layers",
+    "layouts",
+    "blocks",
+    "entity_summary",
+    "unsupported_entities",
+    "inspection_warnings"
+  ],
+  "properties": {
+    "source_drawing": { "type": "string", "minLength": 1 },
+    "file_format": { "type": "string", "enum": ["dxf", "dwg"] },
+    "dxf_version": { "type": ["string", "null"] },
+    "units": { "type": ["object", "string", "null"] },
+    "layers": { "type": "array" },
+    "layouts": { "type": "array" },
+    "blocks": { "type": "array" },
+    "entity_summary": { "type": "object" },
+    "unsupported_entities": { "type": "array" },
+    "inspection_warnings": { "type": "array", "items": { "type": "string" } }
+  }
+}

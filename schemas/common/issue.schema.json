@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opencode-rebar-detailer.local/schemas/common/issue.schema.json",
+  "title": "Artifact Issue",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["issue_id", "code", "severity", "message", "resolution_required"],
+  "properties": {
+    "issue_id": { "type": "string", "minLength": 1 },
+    "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" },
+    "severity": { "type": "string", "enum": ["INFO", "WARNING", "ERROR", "CRITICAL"] },
+    "message": { "type": "string", "minLength": 1 },
+    "field_name": { "type": ["string", "null"] },
+    "source_references": {
+      "type": "array",
+      "items": { "$ref": "./source-reference.schema.json" }
+    },
+    "resolution_required": { "type": "boolean" }
+  }
+}

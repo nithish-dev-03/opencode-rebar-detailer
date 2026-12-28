@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opencode-rebar-detailer.local/schemas/artifacts/document-extraction.schema.json",
+  "title": "Document Extraction Artifact Data",
+  "type": "object",
+  "required": [
+    "documents_processed",
+    "extracted_values",
+    "missing_values",
+    "conflicting_values",
+    "source_references",
+    "extraction_summary"
+  ],
+  "properties": {
+    "documents_processed": { "type": "array", "items": { "type": "object" } },
+    "extracted_values": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["field_name", "value", "provenance"],
+        "properties": {
+          "field_name": { "type": "string", "minLength": 1 },
+          "value": {},
+          "unit": { "type": ["string", "null"] },
+          "provenance": {
+            "type": "string",
+            "enum": ["EXTRACTED", "INFERRED", "UNVERIFIED", "APPROVED", "MISSING", "CONFLICTING"]
+          },
+          "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+          "source_reference": {
+            "oneOf": [
+              { "$ref": "../common/source-reference.schema.json" },
+              { "type": "null" }
+            ]
+          },
+          "notes": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "missing_values": { "type": "array" },
+    "conflicting_values": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["field_name", "source_references"],
+        "properties": {
+          "field_name": { "type": "string", "minLength": 1 },
+          "values": { "type": "array" },
+          "source_references": {
+            "type": "array",
+            "minItems": 2,
+            "items": { "$ref": "../common/source-reference.schema.json" }
+          }
+        }
+      }
+    },
+    "source_references": {
+      "type": "array",
+      "items": { "$ref": "../common/source-reference.schema.json" }
+    },
+    "extraction_summary": { "type": "string" }
+  }
+}

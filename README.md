@@ -74,6 +74,8 @@ Generate standardized footing reinforcement detail **template blocks** (`REBAR_D
     │   └── detail-reinforcement.md         # Canonical slash command for OpenCode
     ├── skills/                             # On-demand reusable skill playbooks
     └── tools/
+        ├── artifact_contracts.py           # Stage 2.1: standardized artifact envelope, enums & strict stdlib validators
+        ├── artifact_io.py                  # Stage 2.1: safe validated JSON artifact reader/writer & CLI
         ├── file_integrity.py               # Stage 1: streaming SHA-256, symlink/path/output guards & atomic JSON writes
         ├── job_manager.py                  # Stage 1: isolated .tmp/jobs/<job_id>/ workspace & manifest CLI
         ├── request_pipeline.py             # Legacy end-to-end pipeline (NOT yet wired to Stage 1 guards; Phase 4 pending)
@@ -321,16 +323,42 @@ Stage 1 is **not yet wired** into legacy scripts. These scripts still carry over
 - `repair_structural_dxf.py` — lossy rebuild (hardcodes `doc.units = 4`, drops handles/paperspace/styles/XDATA/non-`CIRCLE` blocks, explodes `DIMENSION`s to `"S-DIM"`, replaces missing `INSERT`s with circles) with no `output != input` guard.
 - `update_existing_reinforcement.py` — saves directly over `drawing_path` (line 1072) with no `--output` flag.
 
+## Phase 4 Stage 2.1 — Standardized Artifact Contracts (Standalone)
+
+Versioned JSON contracts standardize communication across `orchestrator`, `document`, `cad`, and `verification` without adding external dependencies:
+
+- **Schemas (`schemas/`):** Draft 2020-12 JSON Schemas for `artifact-envelope`, `source-reference`, `issue`, `document-extraction`, `cad-inspection`, `repair-report`, and `verification-report`.
+- **`.opencode/tools/artifact_contracts.py`:** centralized enumerations (`ARTIFACT_STATUSES`, `ISSUE_SEVERITIES`, `PROVENANCE_LABELS`, `CAD_INTEGRITY_STATUSES`), strict stdlib validation (no silent coercion, timezone-aware ISO-8601 timestamps, `MISSING` requires `null`, `INFERRED` never counts as `APPROVED`, conflicts require >= 2 source references, verification keeps `NOT_CERTIFIED_REQUIRES_ENGINEER_REVIEW`).
+- **`.opencode/tools/artifact_io.py`:** reuses Stage 1 `file_integrity.py` and `job_manager.py` to validate before writing, reject writes outside `.json` files in `artifacts/`, `reports/`, or `logs/`, block manifest/input/output/working overwrites and symlinks, publish atomically, and return SHA-256 digests.
+
+```bash
+# Validate an existing artifact JSON file
+python3 .opencode/tools/artifact_io.py validate path/to/artifact.json --job-id <job_id> --type cad_inspection
+
+# Inspect validated artifact metadata
+python3 .opencode/tools/artifact_io.py inspect path/to/artifact.json
+
+# Validate and atomically write an artifact into a job workspace
+python3 .opencode/tools/artifact_io.py write \
+  --input payload.json \
+  --job <job_id> \
+  --output artifacts/cad_inspection.json
+```
+
+> **Integration note:** Stage 2.1 is standalone; agent and `request_pipeline.py` integration is pending later Phase 4 stages.
+
 ## Transitional Implementation Gaps (Pending Later Phase 4 Stages)
 
 Implemented in Stage 1:
 - Isolated job workspace manager (`.tmp/jobs/<job_id>/`) and versioned `job_manifest.json` persistence.
 - Source immutability primitives, streaming SHA-256 verification, symlink/traversal/output-path guards, and atomic writes (standalone CLIs — not yet integrated into `request_pipeline.py`).
 
+Implemented in Stage 2.1:
+- Standardized artifact schemas (`schemas/`), strict stdlib validators (`.opencode/tools/artifact_contracts.py`), and safe JSON artifact reader/writer CLI (`.opencode/tools/artifact_io.py`) — standalone, not yet wired into agents or `request_pipeline.py`.
+
 Still pending:
-- Integration of Stage 1 guards into `request_pipeline.py` and CAD/conversion/repair scripts.
+- Integration of Stage 1 guards and Stage 2.1 contracts into `request_pipeline.py` and CAD/conversion/repair scripts.
 - Non-destructive DXF recovery and preservation audit.
-- Structured JSON artifact writer/reader CLIs (`document_result.json`, `cad_inspection.json`, `repair_report.json`, `verification_report.json`).
 - Approval-record validation and hash-change invalidation.
 - PDF page-level provenance (`extract_inputs.py` currently reports total page count only).
 - Excel extraction via `openpyxl`.
