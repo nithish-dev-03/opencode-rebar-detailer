@@ -55,10 +55,11 @@ JOB ARTIFACTS (.tmp/jobs/<job_id>/)
 
 ## Transitional Implementation Gaps (Pending Later Phase 4 Stages)
 
-**Implemented in Phase 4 — Stage 1 (standalone; not yet wired into legacy pipeline):**
-- Job workspace manager (`job_manager.py`) and versioned `job_manifest.json` under `.tmp/jobs/<job_id>/`.
-- Streaming SHA-256 verification, symlink-aware path/containment validation, protected-input detection, `output/` path validation, and atomic JSON/byte writes (`file_integrity.py`).
-- Stage 1 automated tests (`tests/test_file_integrity.py`, `tests/test_job_manager.py`).
+**Implemented in Phase 4 — Stage 1 / 1.1 (standalone; not yet wired into legacy pipeline):**
+- Job workspace manager (`job_manager.py`) and versioned `job_manifest.json` under `.tmp/jobs/<job_id>/` with atomic input copies and persistent `source_integrity`, `last_verified_at`, and `integrity_failures` updates (preserving `schema_version: "1.0"` and unrelated fields).
+- Streaming SHA-256 verification, strict default symlink rejection (plus loop/dangling detection), directory containment checks, protected-input detection, atomic temp+`fsync`+`os.link`/`os.replace` publishing (no partial destination files), TOCTOU-mitigated `write_safe_output_bytes()`, and blocking guard `require_job_integrity()` (`file_integrity.py`, `job_manager.py`).
+- Stage 1 / 1.1 automated tests (`tests/test_file_integrity.py`, `tests/test_job_manager.py`).
+- **Known limits:** POSIX `os.link()` is required for atomic no-overwrite publishing; complete race-free protection across arbitrary external writers (ODA / `ezdxf.saveas`) is not achievable purely in portable Python.
 
 **Legacy overwrite risks still active (NOT yet refactored):**
 - `request_pipeline.py` (`dxf_to_dwg(..., drawing)` line 525, `shutil.copy2(readable, drawing)` line 561).

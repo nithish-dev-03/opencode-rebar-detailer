@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Filesystem-based job workspace manager and manifest CLI (Phase 4 — Stage 1).
+"""Filesystem-based job workspace manager and manifest CLI (Phase 4 — Stage 1.1).
 
 Creates isolated job workspaces under ``.tmp/jobs/<job_id>/``:
 
@@ -16,20 +16,24 @@ Creates isolated job workspaces under ``.tmp/jobs/<job_id>/``:
         logs/
 
 Original user-provided files are NEVER modified. All internal artifact paths
-stored in ``job_manifest.json`` are relative POSIX paths, and manifests are
-written atomically with overwrite protection.
+stored in ``job_manifest.json`` are relative POSIX paths, manifests are written
+atomically with overwrite protection, and ``verify_job_integrity()`` persists
+``source_integrity``, ``last_verified_at``, and structured failure details
+without changing ``schema_version``.
 
 NOT YET INTEGRATED into legacy ``request_pipeline.py`` (deferred to later stages).
-Approval records are intentionally out of scope for Stage 1.
+Approval records are intentionally out of scope for Stage 1.1.
 """
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
 import shutil
 import sys
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,8 +48,10 @@ from file_integrity import (  # noqa: E402
     DEFAULT_CHUNK_SIZE,
     SUPPORTED_DOCUMENT_EXTENSIONS,
     SUPPORTED_DRAWING_EXTENSIONS,
+    HashMismatchError,
     IntegrityError,
     UnsafePathError,
+    _fsync_directory,
     assert_within_directory,
     atomic_write_json,
     sha256_file,
@@ -53,6 +59,7 @@ from file_integrity import (  # noqa: E402
     validate_output_path,
     validate_relative_artifact_path,
     verify_file_snapshot,
+    write_safe_output_bytes,
 )
 
 SCHEMA_VERSION = "1.0"
@@ -132,16 +139,35 @@ def validate_job_id(job_id: str) -> str:
 
 
 def _copy_regular_file_stream(src: Path, dst: Path, chunk_size: int = DEFAULT_CHUNK_SIZE) -> None:
-    """Copy raw bytes from ``src`` to ``dst`` atomically via exclusive open + fsync."""
+    """Atomically copy raw bytes from ``src`` to ``dst`` without leaving partial files."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    with src.open("rb") as rfh, dst.open("xb") as wfh:
-        while True:
-            chunk = rfh.read(chunk_size)
-            if not chunk:
-                break
-            wfh.write(chunk)
-        wfh.flush()
-        os.fsync(wfh.fileno())
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with src.open("rb") as rfh, os.fdopen(fd, "wb") as wfh:
+            while True:
+                chunk = rfh.read(chunk_size)
+                if not chunk:
+                    break
+                wfh.write(chunk)
+            wfh.flush()
+            os.fsync(wfh.fileno())
+        try:
+            os.link(tmp_path, dst)
+        except FileExistsError as exc:
+            raise FileExistsError(f"Refusing to overwrite existing input copy: {dst}") from exc
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+                raise IntegrityError(
+                    f"Filesystem does not support atomic no-overwrite link publishing for '{dst}': {exc}"
+                ) from exc
+            raise
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        _fsync_directory(dst.parent)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _resolve_job_dir(job_id_or_dir: str | Path, jobs_root: str | Path | None = None) -> Path:
@@ -213,6 +239,11 @@ def validate_manifest(manifest: dict[str, Any], job_dir: Path | None = None) -> 
         raise JobError(f"Invalid manifest source_integrity {manifest['source_integrity']!r}.")
     _validate_iso_tz_timestamp(manifest["created_at"], "created_at")
 
+    if "last_verified_at" in manifest and manifest["last_verified_at"] is not None:
+        _validate_iso_tz_timestamp(manifest["last_verified_at"], "last_verified_at")
+    if "integrity_failures" in manifest and not isinstance(manifest["integrity_failures"], list):
+        raise JobError("Manifest field 'integrity_failures' must be a list.")
+
     inputs = manifest["inputs"]
     if not isinstance(inputs, dict) or "drawing" not in inputs or "documents" not in inputs:
         raise JobError("Manifest 'inputs' must contain 'drawing' and 'documents' keys.")
@@ -238,10 +269,11 @@ def initialize_job(
 ) -> dict[str, Any]:
     """Create an isolated job workspace, copy inputs safely, and write job_manifest.json.
 
-    Original input files are never modified. On any failure, any partially
-    created job workspace is cleaned up automatically.
+    Symlink inputs are rejected by default unless ``allowed_input_root`` is
+    explicitly supplied and the symlink resolves inside it. Original input
+    files are never modified. On any failure, any partially created job
+    workspace is cleaned up automatically.
     """
-    # 1. Validate source drawing & documents before creating any directory
     drawing_src = validate_existing_file(
         drawing_path,
         allowed_extensions=SUPPORTED_DRAWING_EXTENSIONS,
@@ -263,7 +295,6 @@ def initialize_job(
         seen_doc_names.add(key)
         doc_sources.append(doc_src)
 
-    # 2. Validate/generate job ID and reject duplicates
     jid = validate_job_id(job_id) if job_id is not None else generate_job_id(drawing_src, member=member)
     root = Path(jobs_root).expanduser().resolve(strict=False) if jobs_root else DEFAULT_JOBS_ROOT.resolve(strict=False)
     root.mkdir(parents=True, exist_ok=True)
@@ -271,14 +302,12 @@ def initialize_job(
     if job_dir.exists() or job_dir.is_symlink():
         raise FileExistsError(f"Job ID '{jid}' already exists at '{job_dir}'.")
 
-    # 3. Record pre-copy hashes of original files
     drawing_pre_hash = sha256_file(drawing_src)
     drawing_size = drawing_src.stat().st_size
     doc_pre: list[tuple[Path, str, int]] = [
         (p, sha256_file(p), p.stat().st_size) for p in doc_sources
     ]
 
-    # 4. Create isolated workspace; clean up cleanly on any failure
     created_dir = False
     try:
         job_dir.mkdir(parents=False, exist_ok=False)
@@ -286,7 +315,6 @@ def initialize_job(
         for sub in JOB_SUBDIRS:
             (job_dir / sub).mkdir(parents=True, exist_ok=True)
 
-        # Copy drawing preserving original filename & extension
         drawing_dst = job_dir / "input" / drawing_src.name
         _copy_regular_file_stream(drawing_src, drawing_dst)
         copied_check = verify_file_snapshot(drawing_dst, drawing_pre_hash, drawing_size)
@@ -322,16 +350,19 @@ def initialize_job(
                 "sha256": pre_hash,
             })
 
+        now = _utc_now_iso()
         manifest: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "job_id": jid,
             "status": "INITIALIZED",
-            "created_at": _utc_now_iso(),
+            "created_at": now,
+            "last_verified_at": now,
             "inputs": {
                 "drawing": drawing_entry,
                 "documents": doc_entries,
             },
             "source_integrity": "VERIFIED",
+            "integrity_failures": [],
         }
         validate_manifest(manifest, job_dir=job_dir)
         manifest_path = job_dir / MANIFEST_REL_PATH
@@ -380,7 +411,9 @@ def inspect_job(
         "manifest_path": MANIFEST_REL_PATH,
         "status": manifest["status"],
         "created_at": manifest["created_at"],
+        "last_verified_at": manifest.get("last_verified_at"),
         "source_integrity": manifest["source_integrity"],
+        "integrity_failures": manifest.get("integrity_failures", []),
         "drawing": manifest["inputs"]["drawing"],
         "documents": manifest["inputs"]["documents"],
         "directories": present_dirs,
@@ -394,38 +427,141 @@ def _iter_manifest_inputs(manifest: dict[str, Any]) -> list[tuple[str, dict[str,
     return entries
 
 
+def _persist_integrity_result(
+    job_dir: Path,
+    manifest: dict[str, Any],
+    ok: bool,
+    verified_at: str,
+    failures: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Atomically update verification status without erasing unrelated manifest fields."""
+    updated = dict(manifest)
+    updated["last_verified_at"] = verified_at
+    if ok:
+        updated["source_integrity"] = "VERIFIED"
+        updated["integrity_failures"] = []
+        if updated.get("status") == "INTEGRITY_FAILED":
+            updated["status"] = "INITIALIZED"
+    else:
+        updated["source_integrity"] = "FAILED"
+        updated["status"] = "INTEGRITY_FAILED"
+        updated["integrity_failures"] = failures
+    validate_manifest(updated, job_dir=job_dir)
+    manifest_path = validate_relative_artifact_path(MANIFEST_REL_PATH, job_dir)
+    atomic_write_json(manifest_path, updated, allow_overwrite=True)
+    return updated
+
+
 def verify_job_integrity(
     job_id_or_dir: str | Path,
     jobs_root: str | Path | None = None,
     check_originals: bool = True,
+    persist_status: bool = True,
 ) -> dict[str, Any]:
-    """Verify SHA-256 and byte size for all job input copies (and originals)."""
+    """Verify SHA-256 and byte size for all job input copies (and originals).
+
+    When ``persist_status=True`` (default), atomically updates
+    ``source_integrity``, ``last_verified_at``, and ``integrity_failures`` in
+    ``artifacts/job_manifest.json`` (without modifying ``schema_version`` or
+    unrelated fields). Fails explicitly if the manifest cannot be updated.
+    """
     job_dir, manifest = load_job_manifest(job_id_or_dir, jobs_root=jobs_root)
     checks: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
     errors: list[str] = []
 
     for label, entry in _iter_manifest_inputs(manifest):
-        copy_path = validate_relative_artifact_path(entry["job_path"], job_dir)
-        copy_res = verify_file_snapshot(copy_path, entry["sha256"], entry["size_bytes"])
-        checks.append({"target": f"job_copy:{label}", "job_path": entry["job_path"], **copy_res})
+        try:
+            copy_path = validate_relative_artifact_path(entry["job_path"], job_dir)
+            copy_res = verify_file_snapshot(copy_path, entry["sha256"], entry["size_bytes"])
+        except Exception as exc:
+            copy_res = {
+                "ok": False,
+                "path": str(job_dir / entry["job_path"]),
+                "status": "ERROR",
+                "expected_sha256": entry["sha256"],
+                "actual_sha256": None,
+                "expected_size_bytes": entry["size_bytes"],
+                "actual_size_bytes": None,
+                "error": str(exc),
+            }
+        rec_copy = {"target": f"job_copy:{label}", "job_path": entry["job_path"], **copy_res}
+        checks.append(rec_copy)
         if not copy_res["ok"]:
             errors.append(f"job_copy:{label}: {copy_res['error']}")
+            failures.append({
+                "target": f"job_copy:{label}",
+                "job_path": entry["job_path"],
+                "status": copy_res["status"],
+                "expected_sha256": copy_res["expected_sha256"],
+                "actual_sha256": copy_res["actual_sha256"],
+                "error": copy_res["error"],
+            })
 
         if check_originals:
             orig_res = verify_file_snapshot(entry["original_path"], entry["sha256"], entry["size_bytes"])
-            checks.append({"target": f"original:{label}", "job_path": entry["job_path"], **orig_res})
+            rec_orig = {"target": f"original:{label}", "job_path": entry["job_path"], **orig_res}
+            checks.append(rec_orig)
             if not orig_res["ok"]:
                 errors.append(f"original:{label}: {orig_res['error']}")
+                failures.append({
+                    "target": f"original:{label}",
+                    "job_path": entry["job_path"],
+                    "status": orig_res["status"],
+                    "expected_sha256": orig_res["expected_sha256"],
+                    "actual_sha256": orig_res["actual_sha256"],
+                    "error": orig_res["error"],
+                })
 
     ok = len(errors) == 0
+    verified_at = _utc_now_iso()
+    manifest_updated = False
+    if persist_status:
+        _persist_integrity_result(job_dir, manifest, ok, verified_at, failures)
+        manifest_updated = True
+
     return {
         "ok": ok,
         "job_id": manifest["job_id"],
         "job_dir": str(job_dir),
+        "last_verified_at": verified_at,
+        "manifest_updated": manifest_updated,
         "source_integrity": "VERIFIED" if ok else "FAILED",
         "checks": checks,
+        "integrity_failures": failures,
         "errors": errors,
     }
+
+
+def require_job_integrity(
+    job_id_or_dir: str | Path,
+    jobs_root: str | Path | None = None,
+    check_originals: bool = True,
+    persist_status: bool = True,
+) -> dict[str, Any]:
+    """Reusable blocking pre-stage guard: raise ``HashMismatchError`` on any failure."""
+    report = verify_job_integrity(
+        job_id_or_dir,
+        jobs_root=jobs_root,
+        check_originals=check_originals,
+        persist_status=persist_status,
+    )
+    if not report["ok"]:
+        raise HashMismatchError(
+            f"Job '{report['job_id']}' blocked due to source integrity failure: "
+            + "; ".join(report["errors"]),
+            report=report,
+        )
+    return report
+
+
+def _protected_paths_for_job(job_dir: Path, manifest: dict[str, Any]) -> tuple[list[Path], list[Path]]:
+    protected_files: list[Path] = []
+    for _label, entry in _iter_manifest_inputs(manifest):
+        protected_files.append(Path(entry["original_path"]))
+        protected_files.append(validate_relative_artifact_path(entry["job_path"], job_dir))
+    protected_dirs = [job_dir / "input", job_dir / "artifacts"]
+    return protected_files, protected_dirs
 
 
 def validate_job_output_path(
@@ -437,11 +573,7 @@ def validate_job_output_path(
 ) -> dict[str, Any]:
     """Validate a proposed output path against a job's protected inputs and output dir."""
     job_dir, manifest = load_job_manifest(job_id_or_dir, jobs_root=jobs_root)
-    protected_files: list[Path] = []
-    for _label, entry in _iter_manifest_inputs(manifest):
-        protected_files.append(Path(entry["original_path"]))
-        protected_files.append(validate_relative_artifact_path(entry["job_path"], job_dir))
-    protected_dirs = [job_dir / "input", job_dir / "artifacts"]
+    protected_files, protected_dirs = _protected_paths_for_job(job_dir, manifest)
     safe = validate_output_path(
         output_path,
         job_dir=job_dir,
@@ -457,6 +589,38 @@ def validate_job_output_path(
         "candidate": str(output_path),
         "resolved_output_path": str(safe),
         "relative_output_path": safe.relative_to(job_dir).as_posix(),
+    }
+
+
+def write_job_output_bytes(
+    job_id_or_dir: str | Path,
+    output_path: str | Path,
+    data: bytes,
+    jobs_root: str | Path | None = None,
+    allowed_extensions: Sequence[str] | None = SUPPORTED_DRAWING_EXTENSIONS,
+    allow_existing: bool = False,
+    check_originals: bool = True,
+) -> dict[str, Any]:
+    """Enforce source integrity and atomically write output bytes inside ``output/``."""
+    require_job_integrity(job_id_or_dir, jobs_root=jobs_root, check_originals=check_originals)
+    job_dir, manifest = load_job_manifest(job_id_or_dir, jobs_root=jobs_root)
+    protected_files, protected_dirs = _protected_paths_for_job(job_dir, manifest)
+    dest = write_safe_output_bytes(
+        output_path,
+        data,
+        job_dir=job_dir,
+        protected_paths=protected_files,
+        protected_dirs=protected_dirs,
+        allowed_extensions=allowed_extensions,
+        allow_existing=allow_existing,
+    )
+    return {
+        "ok": True,
+        "job_id": manifest["job_id"],
+        "resolved_output_path": str(dest),
+        "relative_output_path": dest.relative_to(job_dir).as_posix(),
+        "size_bytes": dest.stat().st_size,
+        "sha256": sha256_file(dest),
     }
 
 
@@ -483,6 +647,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("job", help="Job ID or path to job directory.")
     p_ver.add_argument("--jobs-root", default=None)
     p_ver.add_argument("--skip-originals", action="store_true", help="Check job input copies only.")
+    p_ver.add_argument("--no-persist", action="store_true", help="Do not update manifest status.")
 
     p_out = sub.add_parser("validate-output", help="Validate a proposed output path for a job.")
     p_out.add_argument("job", help="Job ID or path to job directory.")
@@ -516,6 +681,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.job,
                 jobs_root=args.jobs_root,
                 check_originals=not args.skip_originals,
+                persist_status=not args.no_persist,
             )
             print(json.dumps(res, indent=2))
             return 0 if res["ok"] else 1

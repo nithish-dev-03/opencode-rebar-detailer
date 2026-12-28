@@ -199,6 +199,137 @@ class TestFileIntegrity(unittest.TestCase):
                 1,
             )
 
+    def test_atomic_write_failure_leaves_no_partial_dest_or_temp_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            dest = tdp / "manifest.json"
+            from unittest import mock
+
+            real_fdopen = os.fdopen
+
+            class FailingWriter:
+                def __init__(self, fobj):
+                    self._f = fobj
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return self._f.__exit__(*args)
+
+                def write(self, data):
+                    self._f.write(data[:5])
+                    raise OSError("Simulated mid-write disk full")
+
+                def flush(self):
+                    self._f.flush()
+
+                def fileno(self):
+                    return self._f.fileno()
+
+            with mock.patch("file_integrity.os.fdopen", side_effect=lambda fd, mode: FailingWriter(real_fdopen(fd, mode))):
+                with self.assertRaises(OSError):
+                    fi.atomic_write_bytes(dest, b'{"hello": "world"}', allow_overwrite=False)
+
+            self.assertFalse(dest.exists(), "Partial destination must never be created on write failure")
+            leftovers = [p for p in tdp.iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(leftovers, [], f"Temp files not cleaned up: {leftovers}")
+
+    def test_atomic_write_concurrent_no_overwrite(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            dest = tdp / "race.json"
+            barrier = threading.Barrier(4)
+            results = []
+            lock = threading.Lock()
+
+            def worker(idx):
+                barrier.wait()
+                try:
+                    fi.atomic_write_json(dest, {"winner": idx}, allow_overwrite=False)
+                    outcome = "OK"
+                except FileExistsError:
+                    outcome = "EXISTS"
+                with lock:
+                    results.append(outcome)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(results.count("OK"), 1, f"Expected exactly 1 winner, got {results}")
+            self.assertEqual(results.count("EXISTS"), 3, f"Expected 3 FileExistsError, got {results}")
+            leftovers = [p for p in tdp.iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+            parsed = json.loads(dest.read_text(encoding="utf-8"))
+            self.assertIn("winner", parsed)
+
+    def test_input_symlink_policy_and_loop_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            allowed = tdp / "allowed"
+            outside = tdp / "outside"
+            allowed.mkdir()
+            outside.mkdir()
+            inside_target = allowed / "real.dxf"
+            inside_target.write_bytes(b"real")
+            inside_link = allowed / "inside_link.dxf"
+            os.symlink(inside_target, inside_link)
+            outside_target = outside / "ext.dxf"
+            outside_target.write_bytes(b"ext")
+            outside_link = allowed / "outside_link.dxf"
+            os.symlink(outside_target, outside_link)
+            loop_a = allowed / "loop_a.dxf"
+            loop_b = allowed / "loop_b.dxf"
+            os.symlink(loop_b, loop_a)
+            os.symlink(loop_a, loop_b)
+
+            # Default policy without allowed_root rejects symlinks
+            with self.assertRaises(fi.UnsafePathError):
+                fi.validate_existing_file(inside_link, allowed_extensions=(".dxf",))
+            # Symlink strictly inside allowed_root is allowed
+            self.assertEqual(
+                fi.validate_existing_file(inside_link, allowed_extensions=(".dxf",), allowed_root=allowed),
+                inside_target.resolve(),
+            )
+            # Symlink escaping allowed_root is rejected
+            with self.assertRaises(fi.UnsafePathError):
+                fi.validate_existing_file(outside_link, allowed_extensions=(".dxf",), allowed_root=allowed)
+            # Symlink loop rejected cleanly
+            with self.assertRaises(fi.UnsafePathError):
+                fi.validate_existing_file(loop_a, allowed_extensions=(".dxf",), allowed_root=allowed)
+
+    def test_toctou_parent_swap_detected_before_publish(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            job = tdp / "job"
+            (job / "input").mkdir(parents=True)
+            (job / "output").mkdir(parents=True)
+            outside = tdp / "outside"
+            outside.mkdir()
+            sub = job / "output" / "nested"
+            sub.mkdir()
+            stale_id = fi._dir_identity(sub)
+            # Swap directory for symlink pointing outside job output/
+            sub.rmdir()
+            os.symlink(outside, sub)
+
+            with self.assertRaises(fi.UnsafePathError):
+                fi.atomic_write_bytes(sub / "evil.dxf", b"data", allow_overwrite=False, expected_parent_id=stale_id)
+            with self.assertRaises(fi.UnsafePathError):
+                fi.write_safe_output_bytes(sub / "evil.dxf", b"data", job_dir=job, allowed_extensions=(".dxf",))
+            self.assertFalse((outside / "evil.dxf").exists())
+
+    def test_is_path_within_alias(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            self.assertTrue(fi.is_path_within(d / "sub" / "f.dxf", d))
+            self.assertFalse(fi.is_path_within(d.parent / "other.dxf", d))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -250,6 +250,76 @@ class TestJobManager(unittest.TestCase):
             with self.assertRaises(jm.JobError):
                 jm.inspect_job("cli_01", jobs_root=jobs_root)
 
+    def test_manifest_persists_integrity_status_and_preserves_fields(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_dir = tdp / "src"
+            jobs_root = tdp / "jobs"
+            src_dir.mkdir()
+            dxf, _dwg, pdf, xlsx, _xls = self._create_inputs(src_dir)
+            jm.initialize_job(dxf, [pdf, xlsx], job_id="persist_01", jobs_root=jobs_root)
+
+            mpath = jobs_root / "persist_01" / "artifacts" / "job_manifest.json"
+            data = json.loads(mpath.read_text(encoding="utf-8"))
+            data["custom_meta"] = {"note": "keep-me"}
+            fi.atomic_write_json(mpath, data, allow_overwrite=True)
+
+            # Modify 1 of 2 documents (original replaced with new bytes)
+            xlsx.write_bytes(b"REPLACED_XLSX_CONTENT_LONGER")
+            rep = jm.verify_job_integrity("persist_01", jobs_root=jobs_root, persist_status=True)
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["source_integrity"], "FAILED")
+            self.assertTrue(rep["manifest_updated"])
+            self.assertGreaterEqual(len(rep["integrity_failures"]), 1)
+
+            after = json.loads(mpath.read_text(encoding="utf-8"))
+            self.assertEqual(after["schema_version"], "1.0")
+            self.assertEqual(after["source_integrity"], "FAILED")
+            self.assertEqual(after["status"], "INTEGRITY_FAILED")
+            self.assertEqual(after["custom_meta"], {"note": "keep-me"})
+            self.assertIsNotNone(datetime.fromisoformat(after["last_verified_at"]).tzinfo)
+            self.assertTrue(any(f["target"] == "original:documents[1]" for f in after["integrity_failures"]))
+
+    def test_require_job_integrity_and_write_job_output_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_dir = tdp / "src"
+            jobs_root = tdp / "jobs"
+            src_dir.mkdir()
+            dxf, _dwg, pdf, *_ = self._create_inputs(src_dir)
+            jm.initialize_job(dxf, [pdf], job_id="guard_01", jobs_root=jobs_root)
+
+            # Intact job succeeds and writes safely inside output/
+            wres = jm.write_job_output_bytes(
+                "guard_01", "detail.dxf", b"0\nEOF\n", jobs_root=jobs_root
+            )
+            self.assertTrue(wres["ok"])
+            self.assertEqual(wres["relative_output_path"], "output/detail.dxf")
+
+            # Tamper original drawing -> blocking guard refuses simulated processing!
+            dxf.write_bytes(b"TAMPERED_ORIGINAL")
+            with self.assertRaises(fi.HashMismatchError) as ctx:
+                jm.require_job_integrity("guard_01", jobs_root=jobs_root)
+            self.assertIsNotNone(ctx.exception.report)
+            self.assertFalse(ctx.exception.report["ok"])
+
+            with self.assertRaises(fi.HashMismatchError):
+                jm.write_job_output_bytes("guard_01", "second.dxf", b"0\nEOF\n", jobs_root=jobs_root)
+            self.assertFalse((jobs_root / "guard_01" / "output" / "second.dxf").exists())
+
+    def test_manifest_update_failure_raises_clearly(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_dir = tdp / "src"
+            jobs_root = tdp / "jobs"
+            src_dir.mkdir()
+            dxf, *_ = self._create_inputs(src_dir)
+            jm.initialize_job(dxf, job_id="mfail_01", jobs_root=jobs_root)
+
+            with mock.patch.object(jm, "atomic_write_json", side_effect=OSError("disk read-only")):
+                with self.assertRaises(OSError):
+                    jm.verify_job_integrity("mfail_01", jobs_root=jobs_root, persist_status=True)
+
 
 if __name__ == "__main__":
     unittest.main()

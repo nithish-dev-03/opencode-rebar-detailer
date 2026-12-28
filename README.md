@@ -269,12 +269,17 @@ After each run, inspect the JSON summary (also saved under `.tmp/requests/<run-d
 - `layers_used` and `block_entity_layers_verified`: contain only mapped standard layers from `config.md`
 - `detail_options`, `column_source`, `level_info`, `layer_warnings`, and `assumptions`: reviewed for any flagged defaults or ambiguities
 
-## Phase 4 Stage 1 — Source Safety Foundation (Implemented)
+## Phase 4 Stage 1 / 1.1 — Source Safety Foundation (Hardened)
 
-Two standalone Python standard-library utilities now provide isolated job workspaces and source-file safety primitives:
+Two standalone Python standard-library utilities provide isolated job workspaces and hardened source-file safety primitives:
 
-- **`.opencode/tools/file_integrity.py`** — streaming SHA-256 hashing (`1 MiB` buffer), regular-file & extension validation, symlink-escape detection, directory containment checks, protected-input detection, strict `output/` path validation (rejects `..` traversal, symlinks escaping `output/`, and protected sources), and atomic temp+`fsync`+replace writes with overwrite protection.
-- **`.opencode/tools/job_manager.py`** — creates isolated `.tmp/jobs/<job_id>/` workspaces (`input/`, `input/documents/`, `working/`, `artifacts/`, `output/`, `reports/`, `logs/`), preserves original drawing/document filenames and extensions, rejects duplicate job IDs and duplicate document filenames, cleans up partial directories on failure, writes a versioned `artifacts/job_manifest.json` (`schema_version: "1.0"`, timezone-aware ISO-8601 `created_at`, relative internal paths, no approval records yet), and verifies input/original SHA-256 hashes.
+- **`.opencode/tools/file_integrity.py`** — streaming SHA-256 hashing (`1 MiB` buffer), regular-file & extension validation, strict symlink policy (rejects symlinks by default when no `allowed_root` is supplied; detects dangling symlinks & symlink loops), directory containment checks (`is_within_directory` / `is_path_within`), protected-input detection, `output/` path validation, atomic temp+`fsync` publishing via `os.link()` (no-overwrite) / `os.replace()` (overwrite) with sibling temp-file cleanup (never leaves partial destination files), and TOCTOU-mitigated `write_safe_output_bytes()` (checks parent `(st_dev, st_ino)` identity right before publish).
+- **`.opencode/tools/job_manager.py`** — creates isolated `.tmp/jobs/<job_id>/` workspaces (`input/`, `input/documents/`, `working/`, `artifacts/`, `output/`, `reports/`, `logs/`), preserves original drawing/document filenames and extensions, rejects duplicate job IDs and duplicate document filenames, atomically copies inputs without leaving partial files, cleans up partial directories on failure, writes a versioned `artifacts/job_manifest.json` (`schema_version: "1.0"`, timezone-aware ISO-8601 `created_at` / `last_verified_at`, relative internal paths, `source_integrity`, `integrity_failures`, **no approval records yet**), persists verification results atomically without erasing unrelated manifest fields, and exposes blocking guard `require_job_integrity()` plus `write_job_output_bytes()`.
+
+> **Honest security & platform limitations:**
+> - Atomic no-overwrite creation relies on POSIX `os.link()`; filesystems without hardlink support fail explicitly rather than falling back to non-atomic writes.
+> - Directory `fsync` is best-effort on POSIX and unavailable on some platforms (e.g., Windows).
+> - Complete kernel-level race-free protection across arbitrary external tools (such as ODA File Converter or `ezdxf.saveas(path)`) is not achievable purely in portable Python; `write_safe_output_bytes()` narrows the TOCTOU window rather than eliminating every OS-level race.
 
 ### CLI Usage
 

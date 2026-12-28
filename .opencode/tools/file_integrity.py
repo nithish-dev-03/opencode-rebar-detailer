@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
-"""Source-safety and file-integrity primitives (Phase 4 — Stage 1).
+"""Source-safety and file-integrity primitives (Phase 4 — Stage 1.1 hardened).
 
 Provides streaming SHA-256 hashing, symlink-aware path validation, directory
-containment checks, protected-input detection, output-path validation, and
-atomic file/JSON writes using Python standard library modules only.
+containment checks, protected-input detection, output-path validation with
+TOCTOU mitigation, and atomic file/JSON writes using the Python standard library.
 
-NOTE: Legacy scripts (``request_pipeline.py``, ``convert_dwg.py``,
-``repair_structural_dxf.py``, ``update_existing_reinforcement.py``) are NOT
-yet wired to these guards. Do not assume legacy scripts are protected until
-they are integrated in later stages.
+NOTE (limitations):
+- Legacy scripts (``request_pipeline.py``, ``convert_dwg.py``,
+  ``repair_structural_dxf.py``, ``update_existing_reinforcement.py``) are NOT
+  yet wired to these guards and still carry overwrite/lossy-recovery risks.
+- Complete kernel-level race-free protection across arbitrary external writers
+  (e.g. ODA File Converter or ``ezdxf.saveas(path)``) is not achievable purely
+  in portable Python. ``write_safe_output_bytes()`` narrows the TOCTOU window
+  using temp+fsync+dir-fd/inode checks and atomic ``os.link``/``os.replace``.
+- Atomic no-overwrite creation relies on POSIX ``os.link()`` (hardlinks); on
+  filesystems/platforms that do not support hardlinks, it fails explicitly
+  rather than falling back to non-atomic exclusive writes.
 """
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -42,6 +50,10 @@ class ProtectedPathError(IntegrityError):
 class HashMismatchError(IntegrityError):
     """Raised when a file's SHA-256 hash or byte size fails verification."""
 
+    def __init__(self, message: str, report: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.report = report
+
 
 # --------------------------------------------------------------------------
 # Hashing
@@ -51,9 +63,14 @@ def sha256_file(path: str | Path, chunk_size: int = DEFAULT_CHUNK_SIZE) -> str:
     if chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer.")
     p = Path(path)
-    if not p.exists():
-        raise FileNotFoundError(f"File not found for hashing: {p}")
-    st = p.stat()
+    try:
+        st = p.stat()
+    except FileNotFoundError:
+        raise FileNotFoundError(f"File not found for hashing: {p}") from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UnsafePathError(f"Symlink loop detected while hashing: {p}") from exc
+        raise
     if not stat.S_ISREG(st.st_mode):
         raise IntegrityError(f"Expected a regular file for hashing, got: {p}")
     digest = hashlib.sha256()
@@ -82,14 +99,30 @@ def _has_parent_traversal(raw: str | Path) -> bool:
     return ".." in Path(os.fspath(raw)).parts
 
 
+def _safe_resolve(path: Path, strict: bool = False) -> Path:
+    """Resolve ``path`` while translating symlink loops into ``UnsafePathError``."""
+    try:
+        return path.expanduser().resolve(strict=strict)
+    except RuntimeError as exc:
+        raise UnsafePathError(f"Symlink loop detected for path '{path}': {exc}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UnsafePathError(f"Symlink loop detected for path '{path}': {exc}") from exc
+        raise
+
+
 def is_within_directory(path: str | Path, directory: str | Path) -> bool:
     """Return True if resolved ``path`` resides within resolved ``directory``."""
     try:
-        resolved_path = Path(path).expanduser().resolve(strict=False)
-        resolved_dir = Path(directory).expanduser().resolve(strict=False)
+        resolved_path = _safe_resolve(Path(path), strict=False)
+        resolved_dir = _safe_resolve(Path(directory), strict=False)
         return resolved_path.is_relative_to(resolved_dir)
     except Exception:
         return False
+
+
+# Alias matching review terminology
+is_path_within = is_within_directory
 
 
 def assert_within_directory(
@@ -99,8 +132,8 @@ def assert_within_directory(
 ) -> Path:
     """Resolve ``path`` and verify it stays inside ``directory``."""
     _check_no_null_bytes(path)
-    resolved_dir = Path(directory).expanduser().resolve(strict=False)
-    resolved_path = Path(path).expanduser().resolve(strict=False)
+    resolved_dir = _safe_resolve(Path(directory), strict=False)
+    resolved_path = _safe_resolve(Path(path), strict=False)
     if not resolved_path.is_relative_to(resolved_dir):
         raise UnsafePathError(
             f"Unsafe {label} '{path}' resolves to '{resolved_path}', "
@@ -109,19 +142,14 @@ def assert_within_directory(
     return resolved_path
 
 
-def _check_symlink_components_within(path: Path, allowed_root: Path) -> None:
-    """Verify no symlink along ``path`` escapes ``allowed_root``."""
-    root_resolved = allowed_root.expanduser().resolve(strict=False)
-    # Check path itself if it is a symlink
-    if path.is_symlink():
-        target_resolved = path.resolve(strict=False)
-        if not target_resolved.is_relative_to(root_resolved):
-            raise UnsafePathError(
-                f"Symlink '{path}' points to '{target_resolved}', outside permitted root '{root_resolved}'."
-            )
-    # Check existing ancestor components (stops at filesystem root)
-    probe = path if path.is_absolute() else (Path.cwd() / path)
-    # Walk from top existing parent down toward probe
+def _check_symlink_components_within(path: Path, allowed_root: Path, reject_any_inside_root: bool = False) -> None:
+    """Verify no symlink along ``path`` escapes ``allowed_root`` (or exists inside it)."""
+    root_resolved = _safe_resolve(allowed_root, strict=False)
+    probe = path.expanduser()
+    if not probe.is_absolute():
+        probe = Path.cwd() / probe
+
+    # Walk ancestor chain including probe itself
     ancestors: list[Path] = []
     cur = probe
     while True:
@@ -129,39 +157,91 @@ def _check_symlink_components_within(path: Path, allowed_root: Path) -> None:
         if cur.parent == cur:
             break
         cur = cur.parent
+
     for anc in reversed(ancestors):
-        if anc.is_symlink():
-            target = anc.resolve(strict=False)
-            # Only enforce root containment for symlinks inside allowed_root
-            # (system symlinks like /var -> /private/var above root are ignored).
-            if anc.parent.resolve(strict=False).is_relative_to(root_resolved):
-                if not target.is_relative_to(root_resolved):
-                    raise UnsafePathError(
-                        f"Symlink component '{anc}' points to '{target}', outside permitted root '{root_resolved}'."
-                    )
+        try:
+            is_sym = anc.is_symlink()
+        except OSError:
+            continue
+        if not is_sym:
+            continue
+        parent_resolved = _safe_resolve(anc.parent, strict=False)
+        inside_root = parent_resolved.is_relative_to(root_resolved)
+        if inside_root and reject_any_inside_root:
+            target = _safe_resolve(anc, strict=False)
+            raise UnsafePathError(
+                f"Symlink component '{anc}' is forbidden inside '{root_resolved}' (points to '{target}')."
+            )
+        target = _safe_resolve(anc, strict=False)
+        if anc == probe or inside_root:
+            if not target.is_relative_to(root_resolved):
+                raise UnsafePathError(
+                    f"Symlink component '{anc}' points to '{target}', outside permitted root '{root_resolved}'."
+                )
+
+
+def _check_symlink_loop_safe(path: Path) -> None:
+    """Detect symlink loops on ``path`` explicitly."""
+    if path.is_symlink():
+        _safe_resolve(path, strict=False)
+        try:
+            path.stat()
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise UnsafePathError(f"Symlink loop detected for path '{path}'.") from exc
+            if exc.errno == errno.ENOENT:
+                raise FileNotFoundError(f"Broken (dangling) symlink: {path}") from exc
+            raise
 
 
 def validate_existing_file(
     path: str | Path,
     allowed_extensions: Sequence[str] | None = None,
-    reject_symlinks: bool = False,
+    reject_symlinks: bool | None = None,
     allowed_root: str | Path | None = None,
 ) -> Path:
-    """Validate an existing regular file with optional extension and symlink checks."""
+    """Validate an existing regular file with strict symlink and extension checks.
+
+    Symlink policy:
+    - When ``reject_symlinks`` is ``None`` (default):
+      * If ``allowed_root`` is **not** supplied, symlinks are **rejected** by
+        default so inputs cannot silently resolve outside the caller's boundary.
+      * If ``allowed_root`` **is** supplied, symlinks are allowed **only** if
+        every symlink component and final target resolve inside ``allowed_root``.
+    - Explicit ``reject_symlinks=True`` rejects all symlinks even inside root.
+    - Explicit ``reject_symlinks=False`` permits symlinks (still rejects loops,
+      dangling symlinks, non-regular files, and escapes outside ``allowed_root``
+      when provided).
+    """
     text = _check_no_null_bytes(path)
     p = Path(text).expanduser()
-    if reject_symlinks and p.is_symlink():
-        raise UnsafePathError(f"Symlinks are not permitted for input file: {p}")
+    effective_reject = (allowed_root is None) if reject_symlinks is None else bool(reject_symlinks)
+
+    # Always detect dangling symlinks and symlink loops clearly
+    _check_symlink_loop_safe(p)
+
+    if effective_reject and p.is_symlink():
+        raise UnsafePathError(
+            f"Symlink input rejected by default policy (no allowed_root specified): {p}"
+        )
     if allowed_root is not None:
         _check_symlink_components_within(p, Path(allowed_root))
-    if not p.exists():
+
+    try:
+        exists = p.exists()
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UnsafePathError(f"Symlink loop detected: {p}") from exc
+        raise
+    if not exists:
         if p.is_symlink():
-            raise FileNotFoundError(f"Broken symlink: {p}")
+            raise FileNotFoundError(f"Broken (dangling) symlink: {p}")
         raise FileNotFoundError(f"File not found: {p}")
+
     st = p.stat()
     if not stat.S_ISREG(st.st_mode):
         raise IntegrityError(f"Expected a regular file, got: {p}")
-    resolved = p.resolve(strict=True)
+    resolved = _safe_resolve(p, strict=True)
     if allowed_root is not None:
         assert_within_directory(resolved, allowed_root, label="input file")
     if allowed_extensions is not None:
@@ -182,9 +262,9 @@ def validate_relative_artifact_path(rel_path: str | Path, job_dir: str | Path) -
         raise UnsafePathError(f"Internal artifact path must be relative, got absolute path: {rel_path}")
     if _has_parent_traversal(rel):
         raise UnsafePathError(f"Directory traversal ('..') is forbidden in artifact path: {rel_path}")
-    job_root = Path(job_dir).expanduser().resolve(strict=False)
+    job_root = _safe_resolve(Path(job_dir), strict=False)
     joined = job_root / rel
-    _check_symlink_components_within(joined, job_root)
+    _check_symlink_components_within(joined, job_root, reject_any_inside_root=True)
     return assert_within_directory(joined, job_root, label="artifact path")
 
 
@@ -195,9 +275,15 @@ def create_file_snapshot(
     path: str | Path,
     base_dir: str | Path | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    allowed_root: str | Path | None = None,
+    reject_symlinks: bool | None = None,
 ) -> dict[str, Any]:
     """Create a metadata + SHA-256 snapshot for an existing regular file."""
-    p = validate_existing_file(path)
+    p = validate_existing_file(
+        path,
+        reject_symlinks=reject_symlinks,
+        allowed_root=allowed_root,
+    )
     digest = sha256_file(p, chunk_size=chunk_size)
     size = p.stat().st_size
     snap: dict[str, Any] = {
@@ -208,7 +294,7 @@ def create_file_snapshot(
         "is_symlink_input": Path(path).expanduser().is_symlink(),
     }
     if base_dir is not None:
-        base_resolved = Path(base_dir).expanduser().resolve(strict=False)
+        base_resolved = _safe_resolve(Path(base_dir), strict=False)
         snap["job_path"] = p.relative_to(base_resolved).as_posix()
     return snap
 
@@ -231,7 +317,20 @@ def verify_file_snapshot(
         "actual_size_bytes": None,
         "error": None,
     }
-    if not p.exists():
+    if p.is_symlink():
+        try:
+            _safe_resolve(p, strict=False)
+        except UnsafePathError as exc:
+            result["status"] = "ERROR"
+            result["error"] = str(exc)
+            return result
+    try:
+        exists = p.exists()
+    except OSError as exc:
+        result["status"] = "ERROR"
+        result["error"] = f"Could not inspect file '{p}': {exc}"
+        return result
+    if not exists:
         result["status"] = "MISSING"
         result["error"] = f"File is missing (deleted or moved): {p}"
         return result
@@ -277,17 +376,17 @@ def is_protected_input_path(
     protected_dirs: Iterable[str | Path] = (),
 ) -> tuple[bool, str | None]:
     """Return ``(True, reason)`` if resolved ``candidate`` matches a protected input."""
-    cand_resolved = Path(candidate).expanduser().resolve(strict=False)
+    cand_resolved = _safe_resolve(Path(candidate), strict=False)
     for raw in protected_paths:
         if not raw:
             continue
-        prot = Path(raw).expanduser().resolve(strict=False)
+        prot = _safe_resolve(Path(raw), strict=False)
         if cand_resolved == prot:
             return True, f"Matches protected file '{prot}'."
     for raw_dir in protected_dirs:
         if not raw_dir:
             continue
-        pdir = Path(raw_dir).expanduser().resolve(strict=False)
+        pdir = _safe_resolve(Path(raw_dir), strict=False)
         if cand_resolved.is_relative_to(pdir):
             return True, f"Resides inside protected directory '{pdir}'."
     return False, None
@@ -305,46 +404,51 @@ def validate_output_path(
 
     Enforces:
     - No null bytes or ``..`` traversal components.
-    - No symlinks escaping ``job_dir/output``.
+    - No symlink at ``job_dir``, ``job_dir/output``, any intermediate directory
+      inside ``job_dir/output``, or the target filename itself.
     - Resolved destination resides strictly inside ``job_dir/output`` (not equal
       to ``output/`` itself).
-    - Resolved destination never matches any protected input file or directory
-      (including symlink aliases pointing at protected inputs).
+    - Resolved destination never matches any protected input file or directory.
     - Optional extension allowlist and existing-file overwrite prevention.
     """
     text = _check_no_null_bytes(candidate)
     if _has_parent_traversal(text):
         raise UnsafePathError(f"Directory traversal ('..') is forbidden in output path: {candidate}")
 
-    job_root = Path(job_dir).expanduser().resolve(strict=False)
-    output_dir = (job_root / "output").resolve(strict=False)
-    input_dir = (job_root / "input").resolve(strict=False)
-
-    # Reject symlinked job/output directories pointing outside job root
+    raw_job = Path(job_dir).expanduser()
+    if raw_job.is_symlink():
+        raise UnsafePathError(f"Job directory must not be a symlink: {raw_job}")
+    job_root = _safe_resolve(raw_job, strict=False)
     raw_output_dir = job_root / "output"
     if raw_output_dir.is_symlink():
         raise UnsafePathError(f"Job output directory must not be a symlink: {raw_output_dir}")
+    output_dir = _safe_resolve(raw_output_dir, strict=False)
+    input_dir = _safe_resolve(job_root / "input", strict=False)
 
     raw_cand = Path(text).expanduser()
     cand_abs = raw_cand if raw_cand.is_absolute() else (output_dir / raw_cand)
 
-    # Reject symlink pointing outside output_dir or to protected input
+    # Check symlink loops & reject ANY symlink at destination or inside output_dir
     if cand_abs.is_symlink():
-        target = cand_abs.resolve(strict=False)
-        raise ProtectedPathError(
+        target = _safe_resolve(cand_abs, strict=False)
+        all_prot_dirs = [input_dir, *list(protected_dirs)]
+        is_prot, reason = is_protected_input_path(target, protected_paths, all_prot_dirs)
+        if is_prot:
+            raise ProtectedPathError(
+                f"Refusing symlink output path '{candidate}' (resolves to protected target '{target}': {reason})."
+            )
+        raise UnsafePathError(
             f"Refusing symlink output path '{candidate}' (resolves to '{target}')."
         )
-    _check_symlink_components_within(cand_abs, output_dir)
+    _check_symlink_components_within(cand_abs, job_root, reject_any_inside_root=True)
 
-    resolved = cand_abs.resolve(strict=False)
+    resolved = _safe_resolve(cand_abs, strict=False)
 
-    # Check protected inputs FIRST for clear error semantics
     all_protected_dirs = [input_dir, *list(protected_dirs)]
     is_prot, reason = is_protected_input_path(resolved, protected_paths, all_protected_dirs)
     if is_prot:
         raise ProtectedPathError(f"Output path '{candidate}' is protected: {reason}")
 
-    # Require strictly inside job_dir/output/
     if resolved == output_dir:
         raise UnsafePathError(f"Output path must name a file inside '{output_dir}', not the directory itself.")
     if not resolved.is_relative_to(output_dir):
@@ -370,26 +474,58 @@ def validate_output_path(
 
 
 # --------------------------------------------------------------------------
-# Atomic writes
+# Atomic writes (never leave partial destination on failure)
 # --------------------------------------------------------------------------
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort directory fsync on POSIX so rename/link entries are durable."""
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _dir_identity(directory: Path) -> tuple[int, int]:
+    st = os.lstat(directory)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise UnsafePathError(f"Parent path is not a real non-symlink directory: {directory}")
+    return (st.st_dev, st.st_ino)
+
+
 def atomic_write_bytes(
     target: str | Path,
     data: bytes,
     allow_overwrite: bool = True,
+    expected_parent_id: tuple[int, int] | None = None,
 ) -> Path:
-    """Atomically write bytes to ``target`` using temp-file + fsync + replace."""
-    dest = Path(target).expanduser().resolve(strict=False)
+    """Atomically write bytes to ``target`` without ever leaving a partial destination.
+
+    - Writes completely to a sibling temp file, flushes, and ``fsync``s it.
+    - When ``allow_overwrite=False``, publishes atomically via ``os.link()`` so
+      an existing destination raises ``FileExistsError`` and a failed write never
+      leaves a partial file at ``target``.
+    - When ``allow_overwrite=True``, publishes atomically via ``os.replace()``.
+    - Always cleans up the temp file on failure or completion.
+    - When ``expected_parent_id`` is supplied, re-verifies the parent directory
+      has not been swapped/symlinked right before publishing.
+    """
+    raw_target = Path(target).expanduser()
+    if raw_target.is_symlink():
+        raise UnsafePathError(f"Refusing atomic write to symlink destination: {raw_target}")
+    dest = _safe_resolve(raw_target, strict=False)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if not allow_overwrite:
-        # Exclusive creation guarantees we never overwrite an existing file.
-        try:
-            with dest.open("xb") as fh:
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-        except FileExistsError as exc:
-            raise FileExistsError(f"Refusing to overwrite existing file: {dest}") from exc
-        return dest
+    parent_id = _dir_identity(dest.parent)
+    if expected_parent_id is not None and parent_id != expected_parent_id:
+        raise UnsafePathError(
+            f"Destination parent directory changed unexpectedly before publish: {dest.parent}"
+        )
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
     tmp_path = Path(tmp_name)
@@ -398,11 +534,36 @@ def atomic_write_bytes(
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, dest)
+
+        # Re-check parent directory identity right before atomic publish (TOCTOU mitigation)
+        if _dir_identity(dest.parent) != parent_id:
+            raise UnsafePathError(
+                f"Destination parent directory was replaced during write: {dest.parent}"
+            )
+        if raw_target.is_symlink():
+            raise UnsafePathError(f"Destination became a symlink during write: {raw_target}")
+
+        if allow_overwrite:
+            os.replace(tmp_path, dest)
+        else:
+            try:
+                os.link(tmp_path, dest)
+            except FileExistsError as exc:
+                raise FileExistsError(f"Refusing to overwrite existing file: {dest}") from exc
+            except OSError as exc:
+                if exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+                    raise IntegrityError(
+                        f"Filesystem does not support atomic no-overwrite link publishing for '{dest}': {exc}"
+                    ) from exc
+                raise
+            finally:
+                # Always remove staging temp file after link attempt
+                tmp_path.unlink(missing_ok=True)
+        _fsync_directory(dest.parent)
+        return dest
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
-    return dest
 
 
 def atomic_write_json(
@@ -413,6 +574,58 @@ def atomic_write_json(
     """Atomically write UTF-8 JSON to ``target``."""
     encoded = (json.dumps(payload, indent=2, default=str) + "\n").encode("utf-8")
     return atomic_write_bytes(target, encoded, allow_overwrite=allow_overwrite)
+
+
+def write_safe_output_bytes(
+    candidate: str | Path,
+    data: bytes,
+    job_dir: str | Path,
+    protected_paths: Iterable[str | Path] = (),
+    protected_dirs: Iterable[str | Path] = (),
+    allowed_extensions: Sequence[str] | None = None,
+    allow_existing: bool = False,
+) -> Path:
+    """Validate and atomically publish output bytes inside ``job_dir/output``.
+
+    Couples validation and publishing closely to narrow the TOCTOU window:
+    1. Validates path, symlinks, protected inputs, and extension.
+    2. Creates non-existing parent subdirectories inside ``output/``.
+    3. Captures parent directory ``(st_dev, st_ino)`` via ``lstat``.
+    4. Re-validates path immediately before atomic publish.
+    5. Publishes atomically with ``os.link`` (when ``allow_existing=False``) or
+       ``os.replace`` (when ``allow_existing=True``).
+    """
+    dest = validate_output_path(
+        candidate,
+        job_dir=job_dir,
+        protected_paths=protected_paths,
+        protected_dirs=protected_dirs,
+        allowed_extensions=allowed_extensions,
+        allow_existing=allow_existing,
+    )
+    # Create parent dirs inside output/ carefully (no symlink components)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    parent_id = _dir_identity(dest.parent)
+
+    # Re-validate right before write in case filesystem changed during mkdir
+    dest_rechecked = validate_output_path(
+        dest,
+        job_dir=job_dir,
+        protected_paths=protected_paths,
+        protected_dirs=protected_dirs,
+        allowed_extensions=allowed_extensions,
+        allow_existing=allow_existing,
+    )
+    if dest_rechecked != dest:
+        raise UnsafePathError(
+            f"Output path resolution changed between validation and write: '{dest}' -> '{dest_rechecked}'."
+        )
+    return atomic_write_bytes(
+        dest_rechecked,
+        data,
+        allow_overwrite=allow_existing,
+        expected_parent_id=parent_id,
+    )
 
 
 # --------------------------------------------------------------------------
