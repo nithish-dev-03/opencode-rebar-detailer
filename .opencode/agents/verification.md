@@ -22,6 +22,9 @@ permissions:
     resource: "*"
     effect: deny
   - action: shell
+    resource: "python3 .opencode/tools/layer_config.py"
+    effect: allow
+  - action: shell
     resource: "python3 .opencode/tools/layer_config.py *"
     effect: allow
   - action: shell
@@ -56,7 +59,7 @@ permissions:
 - **Prohibited:** Editing, repairing, deleting, or overwriting source or generated CAD files; suppressing warnings; certifying structural or engineering correctness; spawning additional agents.
 
 ## Tools, Inputs & Outputs
-- **Current tools:** `sha256sum`, `.opencode/tools/layer_config.py`, and read-only inspection of job JSON reports. *(Planned Phase 4: dedicated read-only `verify_output.py` CLI.)*
+- **Current tools:** `sha256sum`, `.opencode/tools/layer_config.py`, and read-only inspection of job JSON reports. *(Planned Phase 4: dedicated read-only `verify_output.py` CLI that writes `reports/verification_report.json` — direct file writes are intentionally denied for this agent.)*
 - **Expected inputs:** `job_id`, `input/source.*`, `output/*`, `artifacts/*`, `reports/repair_report.json` (if present), `logs/*`.
 - **Expected outputs:** Compact JSON envelope (`agent: "verification"`, `stage: "verification"`, `status`, `artifact_path: ".../reports/verification_report.json"`, `summary`, `issues`, `requires_human_review: true`).
 

@@ -25,6 +25,9 @@ permissions:
     resource: "python3 .opencode/tools/resolve_request.py *"
     effect: allow
   - action: shell
+    resource: "python3 .opencode/tools/layer_config.py"
+    effect: allow
+  - action: shell
     resource: "python3 .opencode/tools/layer_config.py *"
     effect: allow
   - action: subagent
@@ -69,4 +72,4 @@ permissions:
 - **Mandatory human approval:** Before generating any CAD output when `build_template = true`, obtain explicit user authorization bound to `job_id`, `source_hashes`, `generation_input_hash`, `approval_timestamp`, and `approval_scope` (a bare boolean is insufficient — see `docs/architecture/approval-and-safety.md`).
 - **On `NEEDS_INPUT` / `CONFLICT` / `PARTIAL`:** Stop before generation, present exact source references and original units, and wait for user input.
 - **On `FAILED` / `BLOCKED`:** Stop cleanly, report reason and log path, never retry deterministic errors blindly.
-- **CLI fallback:** If subagent delegation is unavailable on the active model, run the stages sequentially via Python CLIs without skipping inspection, approval, or verification.
+- **CLI fallback:** If subagent delegation is unavailable on the active model, run the stages sequentially via Python CLIs without skipping inspection, approval, or verification. Note: `request_pipeline.py` is intentionally **not** auto-allowed (requires `ask`) because legacy overwrite/hash gaps remain until Phase 4.

@@ -24,9 +24,6 @@ permissions:
   - action: shell
     resource: "python3 .opencode/tools/extract_inputs.py *"
     effect: allow
-  - action: shell
-    resource: "python3 .opencode/tools/detail_readiness.py *"
-    effect: allow
   - action: subagent
     resource: "*"
     effect: deny
@@ -52,7 +49,7 @@ permissions:
 - **Prohibited:** Silently resolving conflicting values; guessing missing engineering values (cover, spacing, top bars, marks, levels); assuming mm without explicit unit metadata; modifying source documents; running CAD inspection/generation; spawning additional agents.
 
 ## Tools, Inputs & Outputs
-- **Current Python tools:** `.opencode/tools/extract_inputs.py` (PDF schedule/BBS). *(Planned Phase 4: dedicated `openpyxl` Excel extractor, cache, and contract validator.)*
+- **Current Python tools:** `.opencode/tools/extract_inputs.py` (PDF schedule/BBS; returns total page count only — per-page row provenance is pending Phase 4). *(Note: `detail_readiness.py` is currently a library module with no CLI entrypoint and is not permitted via `shell`. Planned Phase 4: Excel extractor via `openpyxl`, PDF page-level provenance, JSON artifact writer CLI, and hash cache.)*
 - **Expected inputs:** `job_id`, preserved PDF/Excel path(s) under `input/documents/`, target member ID.
 - **Expected outputs:** Compact JSON envelope (`schema_version`, `job_id`, `agent: "document"`, `stage: "document_extraction"`, `status`, `artifact_path`, `summary`, `issues`, `requires_human_review`) pointing to `document_result.json`.
 

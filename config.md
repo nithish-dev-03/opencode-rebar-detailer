@@ -1,6 +1,6 @@
 # General Layer Format — Drawing Configuration
 
-Source standard: `/home/m269/Pictures/Screenshot 2026-12-22 201747.png` ("General layer format.").
+Source standard: "General layer format." *(The original reference screenshot asset is not included in this repository.)*
 
 This file is the single source of truth for layers. **Before drawing or updating anything,
 the tools read this file** (`.opencode/tools/layer_config.py`). Every drawn object must be

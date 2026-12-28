@@ -1,6 +1,10 @@
 # AutoCAD Rebar Automation
 
-Update **existing** AutoCAD `.dwg` or `.dxf` drawings **in place** by saving standardized footing reinforcement detail **template blocks** (`REBAR_DETAIL_<member>`) extracted from structural PDF schedules. No block reference/INSERT is created or pasted; insert the template block manually from AutoCAD when needed. Designed to work both as a standalone Python CLI and directly inside **OpenCode** via the `/detail-reinforcement` command.
+Generate standardized footing reinforcement detail **template blocks** (`REBAR_DETAIL_<member>`) from existing AutoCAD `.dwg` or `.dxf` drawings and structural PDF/Excel schedules. Designed to work with **OpenCode** via the `/detail-reinforcement` command and standalone Python tools.
+
+> **Target Workflow (Architecture):** Preserve the original drawing untouched → process an isolated working copy → require explicit human approval → save generated detailing to a **separate output file** → run independent read-only verification.
+>
+> **Transitional Status (Pending Phase 4):** The agent/command/skill architecture is documented in `docs/architecture/`, but legacy Python scripts (`request_pipeline.py`, `update_existing_reinforcement.py`, `repair_structural_dxf.py`, `convert_dwg.py`) still contain overwrite and lossy-recovery risks. Full Python enforcement is **pending Phase 4** — do not run legacy scripts unattended against irreplaceable source drawings.
 
 > **Engineering Notice:** Generated details are intended to assist CAD drafting and must be reviewed and approved by a qualified structural engineer before construction. Ambiguous or missing schedule data (such as cover or hook assumptions) is explicitly flagged in the JSON report instead of fabricated.
 
@@ -44,9 +48,10 @@ Update **existing** AutoCAD `.dwg` or `.dxf` drawings **in place** by saving sta
   - `false` (default): do not edit the drawing; produce a detailed junior-engineer manual drawing brief (confirmed dimensions/reinforcement, missing-data flags, layer table, step-by-step plan/section instructions and QA checklist).
   - `true`: run the data-readiness check first, then build/update the embedded template only if every required value is available; otherwise stop without editing and report exactly what is missing.
 - **No fabricated defaults** — missing cover, bar spacing, column outline, top reinforcement status, levels or BBS marks are reported as missing instead of invented.
-- **In-place template updates** — edits only the requested member's `REBAR_DETAIL_<member>` block definition; no block reference/INSERT is created, moved, or removed, and all modelspace entities remain untouched (`added_handles` and `removed_handles` stay empty).
-- **Automatic backups & verification** — backs up the original drawing under `.tmp/backups/`, runs DXF audit checks, and verifies DWG round-trip reloads.
-- **Native DWG & DXF support** — converts `.dwg` ↔ `.dxf` automatically via **ODA File Converter** + **Xvfb** (headlessly on Linux) and writes back over the same `.dwg` path.
+- **Separate-output safety workflow (target architecture):** Original drawings are preserved untouched, processing runs on an isolated working copy, generation requires explicit approval, output is saved to a separate file, and an independent read-only verifier checks integrity. *(Python-side enforcement is pending Phase 4; see Transitional Implementation Gaps below.)*
+- **Template-only detail blocks** — builds the requested member's `REBAR_DETAIL_<member>` block definition without pasting an INSERT into modelspace (`added_handles` and `removed_handles` stay empty).
+- **Backups & checks** — legacy runs write backups under `.tmp/backups/`, run DXF audit checks, and perform DWG round-trip reloads.
+- **Native DWG & DXF support** — converts `.dwg` ↔ `.dxf` automatically via **ODA File Converter** + **Xvfb** (headlessly on Linux). *(Legacy `request_pipeline.py` currently converts back over the source DWG path; separate output enforcement is pending Phase 4.)*
 - **PDF schedule extraction** — parses Foundation Schedule data and BBS bar marks (when present) using `pdftotext -layout` with `pypdf` fallback.
 - **Enforced CAD layer standard** — reads `config.md` before every edit via `layer_config.py`. Reuses existing mapped layers without modifying their color/linetype (reporting mismatches as warnings) and never creates ad-hoc entity layers like `REBAR_DETAIL_F1`.
 - **Template-only output** — saves the grouped detail as an embedded `REBAR_DETAIL_<member>` block definition for manual insertion in AutoCAD; the placement/collision/INSERT functionality is intentionally removed.
@@ -64,17 +69,19 @@ Update **existing** AutoCAD `.dwg` or `.dxf` drawings **in place** by saving sta
 ├── opencode.jsonc                          # OpenCode config registering /detail-reinforcement
 ├── requirements.txt                        # Python dependencies
 └── .opencode/
+    ├── agents/                             # OpenCode agents (orchestrator, document, cad, verification)
     ├── commands/
-    │   └── detail-reinforcement.md         # Slash command template for OpenCode
+    │   └── detail-reinforcement.md         # Canonical slash command for OpenCode
+    ├── skills/                             # On-demand reusable skill playbooks
     └── tools/
-        ├── request_pipeline.py             # End-to-end pipeline (PDF + drawing + prompt → in-place update)
+        ├── request_pipeline.py             # Legacy end-to-end pipeline (contains overwrite risks; Phase 4 refactor pending)
         ├── resolve_request.py              # Parses a raw message into PDF path, drawing path, and prompt
         ├── extract_inputs.py               # Extracts text and foundation schedule specs from PDFs
         ├── detail_readiness.py             # Pre-build readiness checks + junior-engineer manual drawing brief
         ├── layer_config.py                 # Loads and enforces layer mappings and workflow settings from config.md
         ├── convert_dwg.py                  # DWG ↔ DXF conversion via ODA File Converter + Xvfb
-        ├── repair_structural_dxf.py        # Structural DXF cleanup/repair helper
-        └── update_existing_reinforcement.py # Builds and saves the template-only detail block definition
+        ├── repair_structural_dxf.py        # Legacy lossy DXF rebuild (blocked by cad agent permissions; Phase 4 replacement pending)
+        └── update_existing_reinforcement.py # Builds template block definition (legacy script overwrites input path; Phase 4 fix pending)
 ```
 
 Runtime artifacts (`.tmp/backups/`, `.tmp/conversion/`, `.tmp/requests/`) are created automatically under `.tmp/` and excluded via `.gitignore`.
@@ -116,7 +123,7 @@ docker compose build
 
 ### Run with Docker Compose
 
-Pass the host directory containing your PDF and drawing via `WORK_DIR` (updated in place), and optionally override `ODA_DIR` if ODA File Converter is installed somewhere other than `~/.local/opt/oda-file-converter`:
+Pass the host directory containing your PDF and drawing via `WORK_DIR` (target: separate output file; legacy `request_pipeline.py` currently updates drawings directly until Phase 4), and optionally override `ODA_DIR` if ODA File Converter is installed somewhere other than `~/.local/opt/oda-file-converter`:
 
 ```bash
 WORK_DIR=/path/to/your/drawings docker compose run --rm rebar-pipeline \
@@ -259,6 +266,19 @@ After each run, inspect the JSON summary (also saved under `.tmp/requests/<run-d
 - In template mode: `template_only`: `true`; `template_present_after_reload`: `true`; `template_entity_count`: greater than 0; `added_handles`: `[]` and `removed_handles`: `[]` (no modelspace entity created, moved, or removed); `audit_errors`: `0`; `original_backup` points to the untouched pre-edit copy under `.tmp/backups/`
 - `layers_used` and `block_entity_layers_verified`: contain only mapped standard layers from `config.md`
 - `detail_options`, `column_source`, `level_info`, `layer_warnings`, and `assumptions`: reviewed for any flagged defaults or ambiguities
+
+## Transitional Implementation Gaps (Pending Phase 4)
+
+The OpenCode instruction architecture under `AGENTS.md`, `.opencode/`, and `docs/architecture/` defines the target safety model. The following Python implementations are **not yet complete** and remain scheduled for Phase 4:
+
+- Job manager and `job_manifest.json` persistence (`.tmp/jobs/<job_id>/`).
+- Structured JSON artifact writer/reader CLIs (subagents currently have `edit`/`write` denied).
+- Structured approval-record validation and hash-change invalidation.
+- PDF page-level provenance (`extract_inputs.py` currently reports total page count only).
+- Excel extraction via `openpyxl`.
+- Independent read-only output verification CLI (`verify_output.py`).
+- Safe sequential CLI orchestration fallback without source-overwrite paths.
+- Python-side source immutability (`output != input`) and before/after SHA-256 verification.
 
 ## Git Hygiene
 
