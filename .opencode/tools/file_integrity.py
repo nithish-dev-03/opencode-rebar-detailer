@@ -143,7 +143,12 @@ def assert_within_directory(
 
 
 def _check_symlink_components_within(path: Path, allowed_root: Path, reject_any_inside_root: bool = False) -> None:
-    """Verify no symlink along ``path`` escapes ``allowed_root`` (or exists inside it)."""
+    """Verify no symlink along ``path`` escapes ``allowed_root`` (or exists inside it).
+
+    Fails closed: any filesystem inspection error other than ``ENOENT`` (a
+    not-yet-created path component) raises ``UnsafePathError`` instead of
+    silently skipping the check.
+    """
     root_resolved = _safe_resolve(allowed_root, strict=False)
     probe = path.expanduser()
     if not probe.is_absolute():
@@ -160,10 +165,17 @@ def _check_symlink_components_within(path: Path, allowed_root: Path, reject_any_
 
     for anc in reversed(ancestors):
         try:
-            is_sym = anc.is_symlink()
-        except OSError:
+            lst = os.lstat(anc)
+        except FileNotFoundError:
+            # Component does not exist yet (e.g. new output file or subdir); not a symlink.
             continue
-        if not is_sym:
+        except OSError as exc:
+            if exc.errno == errno.ENOTDIR:
+                raise UnsafePathError(f"Non-directory component encountered while inspecting '{anc}': {exc}") from exc
+            raise UnsafePathError(
+                f"Unable to inspect path component '{anc}' for symlink safety (fail-closed): {exc}"
+            ) from exc
+        if not stat.S_ISLNK(lst.st_mode):
             continue
         parent_resolved = _safe_resolve(anc.parent, strict=False)
         inside_root = parent_resolved.is_relative_to(root_resolved)
@@ -180,9 +192,22 @@ def _check_symlink_components_within(path: Path, allowed_root: Path, reject_any_
                 )
 
 
+def _is_symlink_fail_closed(path: Path) -> bool:
+    """Return True if ``path`` is a symlink; fail closed on unexpected OSError."""
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise UnsafePathError(
+            f"Unable to inspect '{path}' for symlink status (fail-closed): {exc}"
+        ) from exc
+    return stat.S_ISLNK(lst.st_mode)
+
+
 def _check_symlink_loop_safe(path: Path) -> None:
-    """Detect symlink loops on ``path`` explicitly."""
-    if path.is_symlink():
+    """Detect symlink loops and dangling symlinks on ``path`` (fail closed)."""
+    if _is_symlink_fail_closed(path):
         _safe_resolve(path, strict=False)
         try:
             path.stat()
@@ -191,7 +216,9 @@ def _check_symlink_loop_safe(path: Path) -> None:
                 raise UnsafePathError(f"Symlink loop detected for path '{path}'.") from exc
             if exc.errno == errno.ENOENT:
                 raise FileNotFoundError(f"Broken (dangling) symlink: {path}") from exc
-            raise
+            raise UnsafePathError(
+                f"Unable to inspect symlink target for '{path}' (fail-closed): {exc}"
+            ) from exc
 
 
 def validate_existing_file(
@@ -271,6 +298,30 @@ def validate_relative_artifact_path(rel_path: str | Path, job_dir: str | Path) -
 # --------------------------------------------------------------------------
 # Snapshots & verification
 # --------------------------------------------------------------------------
+def capture_file_identity(path: str | Path) -> dict[str, Any]:
+    """Capture filesystem identity metadata (supplements SHA-256 content checks).
+
+    Uses ``os.lstat`` before following symlinks so symlink substitution can be
+    detected. Platforms/filesystems reporting missing or zero ``st_dev``/``st_ino``
+    store ``None`` for those fields rather than inventing values.
+    """
+    p = Path(path).expanduser()
+    lst = os.lstat(p)
+    is_sym = stat.S_ISLNK(lst.st_mode)
+    resolved = _safe_resolve(p, strict=True)
+    st = os.stat(resolved)
+    dev = int(st.st_dev) if getattr(st, "st_dev", None) else None
+    ino = int(st.st_ino) if getattr(st, "st_ino", None) else None
+    mtime_ns = int(st.st_mtime_ns) if hasattr(st, "st_mtime_ns") else None
+    return {
+        "is_symlink": is_sym,
+        "resolved_path": str(resolved),
+        "st_dev": dev,
+        "st_ino": ino,
+        "mtime_ns": mtime_ns,
+    }
+
+
 def create_file_snapshot(
     path: str | Path,
     base_dir: str | Path | None = None,
@@ -278,7 +329,8 @@ def create_file_snapshot(
     allowed_root: str | Path | None = None,
     reject_symlinks: bool | None = None,
 ) -> dict[str, Any]:
-    """Create a metadata + SHA-256 snapshot for an existing regular file."""
+    """Create a metadata + filesystem identity + SHA-256 snapshot for a regular file."""
+    raw_p = Path(path).expanduser()
     p = validate_existing_file(
         path,
         reject_symlinks=reject_symlinks,
@@ -286,12 +338,14 @@ def create_file_snapshot(
     )
     digest = sha256_file(p, chunk_size=chunk_size)
     size = p.stat().st_size
+    identity = capture_file_identity(raw_p)
     snap: dict[str, Any] = {
         "original_path": str(p),
         "file_type": p.suffix.lower().lstrip("."),
         "size_bytes": size,
         "sha256": digest,
-        "is_symlink_input": Path(path).expanduser().is_symlink(),
+        "is_symlink_input": identity["is_symlink"],
+        "identity": identity,
     }
     if base_dir is not None:
         base_resolved = _safe_resolve(Path(base_dir), strict=False)
@@ -303,9 +357,17 @@ def verify_file_snapshot(
     path: str | Path,
     expected_sha256: str,
     expected_size_bytes: int | None = None,
+    expected_identity: dict[str, Any] | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
 ) -> dict[str, Any]:
-    """Verify a file still exists with its expected SHA-256 (and optional size)."""
+    """Verify file content (SHA-256 + size) and optional filesystem identity.
+
+    Content integrity always relies on SHA-256. Filesystem identity metadata
+    (``is_symlink``, ``resolved_path``, ``st_dev``, ``st_ino``) catches path
+    replacement or symlink substitution even when bytes remain identical.
+    ``mtime_ns`` drift is reported as a diagnostic warning rather than treated
+    as proof of content corruption on its own.
+    """
     p = Path(path).expanduser()
     result: dict[str, Any] = {
         "ok": False,
@@ -315,25 +377,30 @@ def verify_file_snapshot(
         "actual_sha256": None,
         "expected_size_bytes": expected_size_bytes,
         "actual_size_bytes": None,
+        "identity_checked": bool(expected_identity),
+        "actual_identity": None,
+        "warnings": [],
         "error": None,
     }
-    if p.is_symlink():
-        try:
-            _safe_resolve(p, strict=False)
-        except UnsafePathError as exc:
-            result["status"] = "ERROR"
-            result["error"] = str(exc)
-            return result
+    # Fail closed on symlink inspection / loops
     try:
+        actual_is_sym = _is_symlink_fail_closed(p)
+        if actual_is_sym:
+            _safe_resolve(p, strict=False)
         exists = p.exists()
-    except OSError as exc:
+    except (UnsafePathError, OSError) as exc:
         result["status"] = "ERROR"
-        result["error"] = f"Could not inspect file '{p}': {exc}"
+        result["error"] = f"Could not inspect file '{p}' (fail-closed): {exc}"
         return result
+
     if not exists:
         result["status"] = "MISSING"
-        result["error"] = f"File is missing (deleted or moved): {p}"
+        result["error"] = (
+            f"Broken (dangling) symlink: {p}" if actual_is_sym
+            else f"File is missing (deleted or moved): {p}"
+        )
         return result
+
     try:
         st = p.stat()
         if not stat.S_ISREG(st.st_mode):
@@ -344,11 +411,14 @@ def verify_file_snapshot(
         result["actual_size_bytes"] = actual_size
         actual_hash = sha256_file(p, chunk_size=chunk_size).lower()
         result["actual_sha256"] = actual_hash
+        actual_identity = capture_file_identity(p)
+        result["actual_identity"] = actual_identity
     except Exception as exc:
         result["status"] = "ERROR"
         result["error"] = str(exc)
         return result
 
+    # 1. Content verification (always authoritative)
     if actual_hash != result["expected_sha256"]:
         result["status"] = "MODIFIED"
         result["error"] = (
@@ -361,6 +431,47 @@ def verify_file_snapshot(
             f"Size mismatch for '{p}': expected {expected_size_bytes} bytes, got {actual_size} bytes."
         )
         return result
+
+    # 2. Optional filesystem identity verification (detects symlink/inode replacement)
+    if expected_identity:
+        exp_sym = expected_identity.get("is_symlink")
+        if exp_sym is False and actual_identity["is_symlink"]:
+            result["status"] = "SYMLINK_SUBSTITUTED"
+            result["error"] = (
+                f"Source path '{p}' was replaced by a symlink pointing to '{actual_identity['resolved_path']}' "
+                "(even though file contents match)."
+            )
+            return result
+        exp_resolved = expected_identity.get("resolved_path")
+        if exp_resolved and actual_identity["resolved_path"] != exp_resolved:
+            result["status"] = "IDENTITY_CHANGED"
+            result["error"] = (
+                f"Resolved path changed for '{p}': expected '{exp_resolved}', "
+                f"got '{actual_identity['resolved_path']}'."
+            )
+            return result
+        exp_dev = expected_identity.get("st_dev")
+        act_dev = actual_identity.get("st_dev")
+        exp_ino = expected_identity.get("st_ino")
+        act_ino = actual_identity.get("st_ino")
+        if (
+            exp_dev is not None and act_dev is not None and exp_dev != act_dev
+        ) or (
+            exp_ino is not None and act_ino is not None and exp_ino != act_ino
+        ):
+            result["status"] = "IDENTITY_CHANGED"
+            result["error"] = (
+                f"Filesystem object replaced for '{p}': expected (dev={exp_dev}, ino={exp_ino}), "
+                f"got (dev={act_dev}, ino={act_ino}). Content hash matches, but path identity changed."
+            )
+            return result
+        exp_mtime = expected_identity.get("mtime_ns")
+        act_mtime = actual_identity.get("mtime_ns")
+        if exp_mtime is not None and act_mtime is not None and exp_mtime != act_mtime:
+            result["warnings"].append(
+                f"Modification time changed for '{p}' (expected mtime_ns={exp_mtime}, got {act_mtime}); "
+                "content SHA-256 and inode remain unchanged."
+            )
 
     result["ok"] = True
     result["status"] = "VERIFIED"
@@ -416,11 +527,11 @@ def validate_output_path(
         raise UnsafePathError(f"Directory traversal ('..') is forbidden in output path: {candidate}")
 
     raw_job = Path(job_dir).expanduser()
-    if raw_job.is_symlink():
+    if _is_symlink_fail_closed(raw_job):
         raise UnsafePathError(f"Job directory must not be a symlink: {raw_job}")
     job_root = _safe_resolve(raw_job, strict=False)
     raw_output_dir = job_root / "output"
-    if raw_output_dir.is_symlink():
+    if _is_symlink_fail_closed(raw_output_dir):
         raise UnsafePathError(f"Job output directory must not be a symlink: {raw_output_dir}")
     output_dir = _safe_resolve(raw_output_dir, strict=False)
     input_dir = _safe_resolve(job_root / "input", strict=False)
@@ -429,7 +540,7 @@ def validate_output_path(
     cand_abs = raw_cand if raw_cand.is_absolute() else (output_dir / raw_cand)
 
     # Check symlink loops & reject ANY symlink at destination or inside output_dir
-    if cand_abs.is_symlink():
+    if _is_symlink_fail_closed(cand_abs):
         target = _safe_resolve(cand_abs, strict=False)
         all_prot_dirs = [input_dir, *list(protected_dirs)]
         is_prot, reason = is_protected_input_path(target, protected_paths, all_prot_dirs)

@@ -28,16 +28,24 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import json
 import os
 import re
 import shutil
 import sys
 import tempfile
+import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Iterator, Sequence
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parent.parent
@@ -54,6 +62,7 @@ from file_integrity import (  # noqa: E402
     _fsync_directory,
     assert_within_directory,
     atomic_write_json,
+    capture_file_identity,
     sha256_file,
     validate_existing_file,
     validate_output_path,
@@ -65,6 +74,8 @@ from file_integrity import (  # noqa: E402
 SCHEMA_VERSION = "1.0"
 DEFAULT_JOBS_ROOT = PROJECT_ROOT / ".tmp" / "jobs"
 MANIFEST_REL_PATH = "artifacts/job_manifest.json"
+MANIFEST_LOCK_REL_PATH = "artifacts/.job_manifest.lock"
+DEFAULT_LOCK_TIMEOUT_SECONDS = 5.0
 JOB_SUBDIRS = (
     "input",
     "input/documents",
@@ -103,6 +114,102 @@ REQUIRED_INPUT_KEYS = (
 
 class JobError(IntegrityError):
     """Raised when job workspace initialization or manifest validation fails."""
+
+
+class ManifestLockError(JobError):
+    """Raised when the manifest lock cannot be acquired before timeout."""
+
+
+class ManifestConflictError(JobError):
+    """Raised when optimistic concurrency detects an unexpected manifest change."""
+
+
+# --------------------------------------------------------------------------
+# Manifest locking (POSIX flock; O_EXCL fallback on non-POSIX)
+# --------------------------------------------------------------------------
+@contextmanager
+def manifest_lock(
+    job_dir: Path,
+    timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
+    poll_interval: float = 0.05,
+) -> Iterator[None]:
+    """Serialize manifest read-modify-write cycles safely across processes.
+
+    On POSIX, uses ``fcntl.flock`` on a persistent sibling lock file so the
+    kernel automatically releases the lock if a process crashes (no stale locks).
+    On non-POSIX platforms lacking ``fcntl``, falls back to ``O_CREAT | O_EXCL``
+    (note: a hard crash on non-POSIX may leave a lock file requiring manual removal).
+    """
+    lock_path = validate_relative_artifact_path(MANIFEST_LOCK_REL_PATH, job_dir)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+
+    if fcntl is not None:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        acquired = False
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise ManifestLockError(
+                            f"Timed out after {timeout_seconds:.2f}s waiting for manifest lock '{lock_path}'."
+                        ) from None
+                    time.sleep(poll_interval)
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EACCES):
+                        if time.monotonic() >= deadline:
+                            raise ManifestLockError(
+                                f"Timed out after {timeout_seconds:.2f}s waiting for manifest lock '{lock_path}'."
+                            ) from None
+                        time.sleep(poll_interval)
+                    else:
+                        raise ManifestLockError(f"Failed acquiring manifest lock '{lock_path}': {exc}") from exc
+            yield
+        finally:
+            if acquired:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+        return
+
+    # Non-POSIX fallback (exclusive lockfile creation)
+    acquired_fd: int | None = None
+    while True:
+        try:
+            acquired_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise ManifestLockError(
+                    f"Timed out after {timeout_seconds:.2f}s waiting for manifest lock '{lock_path}'."
+                ) from None
+            time.sleep(poll_interval)
+    try:
+        yield
+    finally:
+        if acquired_fd is not None:
+            os.close(acquired_fd)
+        lock_path.unlink(missing_ok=True)
+
+
+def _read_manifest_with_digest(job_dir: Path) -> tuple[dict[str, Any], str]:
+    manifest_path = validate_relative_artifact_path(MANIFEST_REL_PATH, job_dir)
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Job manifest not found: {manifest_path}")
+    raw = manifest_path.read_bytes()
+    digest = sha256_file(manifest_path)
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise JobError(f"Job manifest is invalid JSON ({manifest_path}): {exc}") from exc
+    validate_manifest(manifest, job_dir=job_dir)
+    return manifest, digest
 
 
 # --------------------------------------------------------------------------
@@ -316,11 +423,17 @@ def initialize_job(
             (job_dir / sub).mkdir(parents=True, exist_ok=True)
 
         drawing_dst = job_dir / "input" / drawing_src.name
+        drawing_identity_orig = capture_file_identity(drawing_path)
         _copy_regular_file_stream(drawing_src, drawing_dst)
-        copied_check = verify_file_snapshot(drawing_dst, drawing_pre_hash, drawing_size)
+        drawing_identity_copy = capture_file_identity(drawing_dst)
+        copied_check = verify_file_snapshot(
+            drawing_dst, drawing_pre_hash, drawing_size, expected_identity=drawing_identity_copy
+        )
         if not copied_check["ok"]:
             raise JobError(f"Drawing copy verification failed: {copied_check['error']}")
-        orig_check = verify_file_snapshot(drawing_src, drawing_pre_hash, drawing_size)
+        orig_check = verify_file_snapshot(
+            drawing_path, drawing_pre_hash, drawing_size, expected_identity=drawing_identity_orig
+        )
         if not orig_check["ok"]:
             raise JobError(f"CRITICAL: Original drawing changed during initialization: {orig_check['error']}")
 
@@ -330,16 +443,25 @@ def initialize_job(
             "file_type": drawing_src.suffix.lower().lstrip("."),
             "size_bytes": drawing_size,
             "sha256": drawing_pre_hash,
+            "identity": drawing_identity_orig,
+            "copy_identity": drawing_identity_copy,
         }
 
         doc_entries: list[dict[str, Any]] = []
-        for doc_src, pre_hash, doc_size in doc_pre:
+        for idx, (doc_src, pre_hash, doc_size) in enumerate(doc_pre):
+            raw_doc_path = document_paths[idx]
+            doc_identity_orig = capture_file_identity(raw_doc_path)
             doc_dst = job_dir / "input" / "documents" / doc_src.name
             _copy_regular_file_stream(doc_src, doc_dst)
-            d_copy_check = verify_file_snapshot(doc_dst, pre_hash, doc_size)
+            doc_identity_copy = capture_file_identity(doc_dst)
+            d_copy_check = verify_file_snapshot(
+                doc_dst, pre_hash, doc_size, expected_identity=doc_identity_copy
+            )
             if not d_copy_check["ok"]:
                 raise JobError(f"Document copy verification failed: {d_copy_check['error']}")
-            d_orig_check = verify_file_snapshot(doc_src, pre_hash, doc_size)
+            d_orig_check = verify_file_snapshot(
+                raw_doc_path, pre_hash, doc_size, expected_identity=doc_identity_orig
+            )
             if not d_orig_check["ok"]:
                 raise JobError(f"CRITICAL: Original document changed during initialization: {d_orig_check['error']}")
             doc_entries.append({
@@ -348,6 +470,8 @@ def initialize_job(
                 "file_type": doc_src.suffix.lower().lstrip("."),
                 "size_bytes": doc_size,
                 "sha256": pre_hash,
+                "identity": doc_identity_orig,
+                "copy_identity": doc_identity_copy,
             })
 
         now = _utc_now_iso()
@@ -427,29 +551,63 @@ def _iter_manifest_inputs(manifest: dict[str, Any]) -> list[tuple[str, dict[str,
     return entries
 
 
+def update_job_manifest(
+    job_id_or_dir: str | Path,
+    updater: Callable[[dict[str, Any]], dict[str, Any]],
+    jobs_root: str | Path | None = None,
+    timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
+    expected_manifest_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Perform a locked, validated, atomic read-modify-write on ``job_manifest.json``.
+
+    Re-reads the latest manifest *inside* the lock so concurrent updates never
+    silently overwrite unrelated fields or lost updates. Optional
+    ``expected_manifest_sha256`` enables optimistic conflict detection.
+    """
+    job_dir = _resolve_job_dir(job_id_or_dir, jobs_root=jobs_root)
+    with manifest_lock(job_dir, timeout_seconds=timeout_seconds):
+        current, current_sha = _read_manifest_with_digest(job_dir)
+        if expected_manifest_sha256 is not None and current_sha != expected_manifest_sha256.lower():
+            raise ManifestConflictError(
+                f"Manifest changed concurrently before update: expected sha256 "
+                f"{expected_manifest_sha256.lower()}, found {current_sha}."
+            )
+        updated = updater(dict(current))
+        validate_manifest(updated, job_dir=job_dir)
+        manifest_path = validate_relative_artifact_path(MANIFEST_REL_PATH, job_dir)
+        atomic_write_json(manifest_path, updated, allow_overwrite=True)
+        return updated
+
+
 def _persist_integrity_result(
     job_dir: Path,
     manifest: dict[str, Any],
     ok: bool,
     verified_at: str,
     failures: list[dict[str, Any]],
+    timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
+    expected_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Atomically update verification status without erasing unrelated manifest fields."""
-    updated = dict(manifest)
-    updated["last_verified_at"] = verified_at
-    if ok:
-        updated["source_integrity"] = "VERIFIED"
-        updated["integrity_failures"] = []
-        if updated.get("status") == "INTEGRITY_FAILED":
-            updated["status"] = "INITIALIZED"
-    else:
-        updated["source_integrity"] = "FAILED"
-        updated["status"] = "INTEGRITY_FAILED"
-        updated["integrity_failures"] = failures
-    validate_manifest(updated, job_dir=job_dir)
-    manifest_path = validate_relative_artifact_path(MANIFEST_REL_PATH, job_dir)
-    atomic_write_json(manifest_path, updated, allow_overwrite=True)
-    return updated
+    """Atomically update verification status under lock without erasing unrelated fields."""
+    def _apply(current: dict[str, Any]) -> dict[str, Any]:
+        current["last_verified_at"] = verified_at
+        if ok:
+            current["source_integrity"] = "VERIFIED"
+            current["integrity_failures"] = []
+            if current.get("status") == "INTEGRITY_FAILED":
+                current["status"] = "INITIALIZED"
+        else:
+            current["source_integrity"] = "FAILED"
+            current["status"] = "INTEGRITY_FAILED"
+            current["integrity_failures"] = failures
+        return current
+
+    return update_job_manifest(
+        job_dir,
+        _apply,
+        timeout_seconds=timeout_seconds,
+        expected_manifest_sha256=expected_manifest_sha256,
+    )
 
 
 def verify_job_integrity(
@@ -457,13 +615,15 @@ def verify_job_integrity(
     jobs_root: str | Path | None = None,
     check_originals: bool = True,
     persist_status: bool = True,
+    lock_timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Verify SHA-256 and byte size for all job input copies (and originals).
+    """Verify SHA-256, byte size, and filesystem identity for job inputs (and originals).
 
     When ``persist_status=True`` (default), atomically updates
-    ``source_integrity``, ``last_verified_at``, and ``integrity_failures`` in
-    ``artifacts/job_manifest.json`` (without modifying ``schema_version`` or
-    unrelated fields). Fails explicitly if the manifest cannot be updated.
+    ``source_integrity``, ``last_verified_at``, and ``integrity_failures`` inside
+    a locked read-modify-write of ``artifacts/job_manifest.json`` (without
+    modifying ``schema_version`` or unrelated fields). Backward-compatible with
+    legacy manifests that omit optional ``identity`` / ``copy_identity`` metadata.
     """
     job_dir, manifest = load_job_manifest(job_id_or_dir, jobs_root=jobs_root)
     checks: list[dict[str, Any]] = []
@@ -473,7 +633,12 @@ def verify_job_integrity(
     for label, entry in _iter_manifest_inputs(manifest):
         try:
             copy_path = validate_relative_artifact_path(entry["job_path"], job_dir)
-            copy_res = verify_file_snapshot(copy_path, entry["sha256"], entry["size_bytes"])
+            copy_res = verify_file_snapshot(
+                copy_path,
+                entry["sha256"],
+                entry["size_bytes"],
+                expected_identity=entry.get("copy_identity"),
+            )
         except Exception as exc:
             copy_res = {
                 "ok": False,
@@ -483,6 +648,9 @@ def verify_job_integrity(
                 "actual_sha256": None,
                 "expected_size_bytes": entry["size_bytes"],
                 "actual_size_bytes": None,
+                "identity_checked": False,
+                "actual_identity": None,
+                "warnings": [],
                 "error": str(exc),
             }
         rec_copy = {"target": f"job_copy:{label}", "job_path": entry["job_path"], **copy_res}
@@ -499,7 +667,12 @@ def verify_job_integrity(
             })
 
         if check_originals:
-            orig_res = verify_file_snapshot(entry["original_path"], entry["sha256"], entry["size_bytes"])
+            orig_res = verify_file_snapshot(
+                entry["original_path"],
+                entry["sha256"],
+                entry["size_bytes"],
+                expected_identity=entry.get("identity"),
+            )
             rec_orig = {"target": f"original:{label}", "job_path": entry["job_path"], **orig_res}
             checks.append(rec_orig)
             if not orig_res["ok"]:
@@ -517,7 +690,14 @@ def verify_job_integrity(
     verified_at = _utc_now_iso()
     manifest_updated = False
     if persist_status:
-        _persist_integrity_result(job_dir, manifest, ok, verified_at, failures)
+        _persist_integrity_result(
+            job_dir,
+            manifest,
+            ok,
+            verified_at,
+            failures,
+            timeout_seconds=lock_timeout_seconds,
+        )
         manifest_updated = True
 
     return {

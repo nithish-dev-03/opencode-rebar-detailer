@@ -320,6 +320,143 @@ class TestJobManager(unittest.TestCase):
                 with self.assertRaises(OSError):
                     jm.verify_job_integrity("mfail_01", jobs_root=jobs_root, persist_status=True)
 
+    def test_original_symlink_substitution_and_copy_replacement_detected(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_dir = tdp / "src"
+            jobs_root = tdp / "jobs"
+            src_dir.mkdir()
+            dxf, _dwg, pdf, *_ = self._create_inputs(src_dir)
+            dxf_bytes = dxf.read_bytes()
+            res = jm.initialize_job(dxf, [pdf], job_id="id_01", jobs_root=jobs_root)
+            job_dir = Path(res["job_dir"])
+
+            # Replace original drawing with a symlink to identical bytes
+            alt = tdp / "alt.dxf"
+            alt.write_bytes(dxf_bytes)
+            dxf.unlink()
+            os.symlink(alt, dxf)
+            rep1 = jm.verify_job_integrity("id_01", jobs_root=jobs_root)
+            self.assertFalse(rep1["ok"])
+            self.assertTrue(any(f["status"] == "SYMLINK_SUBSTITUTED" for f in rep1["integrity_failures"]))
+
+            # Replace job input copy with a fresh file (distinct inode) with identical bytes
+            copy_p = job_dir / "input" / "footing_plan.dxf"
+            replacement = tdp / "copy_replacement.dxf"
+            replacement.write_bytes(dxf_bytes)
+            os.replace(replacement, copy_p)
+            rep2 = jm.verify_job_integrity("id_01", jobs_root=jobs_root, check_originals=False)
+            self.assertFalse(rep2["ok"])
+            self.assertTrue(any(f["status"] == "IDENTITY_CHANGED" for f in rep2["integrity_failures"]))
+
+    def test_legacy_manifest_without_identity_remains_compatible(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_dir = tdp / "src"
+            jobs_root = tdp / "jobs"
+            src_dir.mkdir()
+            dxf, _dwg, pdf, *_ = self._create_inputs(src_dir)
+            jm.initialize_job(dxf, [pdf], job_id="legacy_01", jobs_root=jobs_root)
+
+            mpath = jobs_root / "legacy_01" / "artifacts" / "job_manifest.json"
+            m = json.loads(mpath.read_text(encoding="utf-8"))
+            m["inputs"]["drawing"].pop("identity", None)
+            m["inputs"]["drawing"].pop("copy_identity", None)
+            m["inputs"]["documents"][0].pop("identity", None)
+            m["inputs"]["documents"][0].pop("copy_identity", None)
+            m.pop("last_verified_at", None)
+            m.pop("integrity_failures", None)
+            fi.atomic_write_json(mpath, m, allow_overwrite=True)
+
+            rep = jm.verify_job_integrity("legacy_01", jobs_root=jobs_root)
+            self.assertTrue(rep["ok"])
+            self.assertTrue(all(not c["identity_checked"] for c in rep["checks"]))
+
+    def test_concurrent_manifest_updates_preserve_all_fields(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_dir = tdp / "src"
+            jobs_root = tdp / "jobs"
+            src_dir.mkdir()
+            dxf, *_ = self._create_inputs(src_dir)
+            jm.initialize_job(dxf, job_id="conc_01", jobs_root=jobs_root)
+
+            barrier = threading.Barrier(2)
+            errors = []
+
+            def add_field(key, val):
+                barrier.wait()
+                try:
+                    def _upd(cur):
+                        cur[key] = val
+                        return cur
+                    jm.update_job_manifest("conc_01", _upd, jobs_root=jobs_root)
+                except Exception as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=add_field, args=("field_a", 1))
+            t2 = threading.Thread(target=add_field, args=("field_b", 2))
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+
+            self.assertEqual(errors, [])
+            mpath = jobs_root / "conc_01" / "artifacts" / "job_manifest.json"
+            final = json.loads(mpath.read_text(encoding="utf-8"))
+            self.assertEqual(final.get("field_a"), 1)
+            self.assertEqual(final.get("field_b"), 2)
+
+    def test_simultaneous_integrity_verification_and_lock_conflict(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_dir = tdp / "src"
+            jobs_root = tdp / "jobs"
+            src_dir.mkdir()
+            dxf, *_ = self._create_inputs(src_dir)
+            res = jm.initialize_job(dxf, job_id="sim_01", jobs_root=jobs_root)
+            job_dir = Path(res["job_dir"])
+
+            # 1. Simultaneous verify calls stay consistent
+            barrier = threading.Barrier(2)
+            outcomes = []
+
+            def run_verify():
+                barrier.wait()
+                r = jm.verify_job_integrity("sim_01", jobs_root=jobs_root)
+                outcomes.append(r["ok"])
+
+            t1 = threading.Thread(target=run_verify)
+            t2 = threading.Thread(target=run_verify)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+            self.assertEqual(outcomes, [True, True])
+
+            # 2. Optimistic concurrency detects stale manifest SHA-256
+            with self.assertRaises(jm.ManifestConflictError):
+                jm.update_job_manifest(
+                    "sim_01",
+                    lambda c: c,
+                    jobs_root=jobs_root,
+                    expected_manifest_sha256="0" * 64,
+                )
+
+            # 3. Lock timeout raises ManifestLockError cleanly
+            with jm.manifest_lock(job_dir, timeout_seconds=1.0):
+                with self.assertRaises(jm.ManifestLockError):
+                    jm.update_job_manifest(
+                        "sim_01",
+                        lambda c: c,
+                        jobs_root=jobs_root,
+                        timeout_seconds=0.1,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -330,6 +330,63 @@ class TestFileIntegrity(unittest.TestCase):
             self.assertTrue(fi.is_path_within(d / "sub" / "f.dxf", d))
             self.assertFalse(fi.is_path_within(d.parent / "other.dxf", d))
 
+    def test_symlink_inspection_fails_closed_on_oserror(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            job = tdp / "job"
+            (job / "input").mkdir(parents=True)
+            (job / "output").mkdir(parents=True)
+            real_lstat = os.lstat
+            target = job / "output" / "uninspectable.dxf"
+
+            def deny_lstat(path, *args, **kwargs):
+                if Path(path) == target:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_lstat(path, *args, **kwargs)
+
+            with mock.patch("file_integrity.os.lstat", side_effect=deny_lstat):
+                with self.assertRaises(fi.UnsafePathError):
+                    fi.validate_output_path(target, job)
+
+            with mock.patch("file_integrity.os.lstat", side_effect=deny_lstat):
+                with self.assertRaises(fi.UnsafePathError):
+                    fi.validate_existing_file(target)
+
+    def test_identity_verification_detects_symlink_substitution_and_inode_replacement(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            payload = b"IDENTICAL_DRAWING_BYTES_0123456789"
+            orig = tdp / "source.dxf"
+            orig.write_bytes(payload)
+            snap = fi.create_file_snapshot(orig)
+            self.assertTrue(fi.verify_file_snapshot(orig, snap["sha256"], snap["size_bytes"], snap["identity"])["ok"])
+
+            # 1. Replace with a symlink to another file with identical bytes
+            alt = tdp / "alt.dxf"
+            alt.write_bytes(payload)
+            orig.unlink()
+            os.symlink(alt, orig)
+            sym_res = fi.verify_file_snapshot(orig, snap["sha256"], snap["size_bytes"], snap["identity"])
+            self.assertFalse(sym_res["ok"])
+            self.assertEqual(sym_res["status"], "SYMLINK_SUBSTITUTED")
+
+            # 2. Replace with a new regular file (distinct inode) with identical bytes
+            # Create replacement before os.replace so ext4/tmpfs does not recycle the freed inode.
+            replacement = tdp / "replacement.dxf"
+            replacement.write_bytes(payload)
+            os.replace(replacement, orig)
+            ino_res = fi.verify_file_snapshot(orig, snap["sha256"], snap["size_bytes"], snap["identity"])
+            self.assertFalse(ino_res["ok"])
+            self.assertEqual(ino_res["status"], "IDENTITY_CHANGED")
+
+            # 3. Missing platform metadata (st_dev/st_ino=None) degrades gracefully
+            partial_id = {**snap["identity"], "st_dev": None, "st_ino": None}
+            ok_partial = fi.verify_file_snapshot(orig, snap["sha256"], snap["size_bytes"], partial_id)
+            self.assertTrue(ok_partial["ok"])
+            self.assertEqual(ok_partial["status"], "VERIFIED")
+
 
 if __name__ == "__main__":
     unittest.main()
