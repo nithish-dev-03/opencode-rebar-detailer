@@ -1,230 +1,264 @@
 # AutoCAD Rebar Automation
 
-Update **existing** AutoCAD `.dwg` or `.dxf` drawings **in place** by saving standardized footing reinforcement detail **template blocks** (`REBAR_DETAIL_<member>`) extracted from structural PDF schedules. No block reference/INSERT is created or pasted; insert the template block manually from AutoCAD when needed. Designed to work both as a standalone Python CLI and directly inside **OpenCode** via the `/detail-reinforcement` command.
+Update **existing** AutoCAD `.dwg` or `.dxf` drawings **in place** by saving standardized footing reinforcement detail **template blocks** (`REBAR_DETAIL_<member>`) extracted from structural PDF schedules. No block reference/INSERT is created or pasted; insert the template block manually from AutoCAD when needed. Runs identically on **Windows** and **Linux** as a standalone Python CLI (`python -m rebar_detailer`) and inside **OpenCode** via `/detail-reinforcement`.
 
 > **Engineering Notice:** Generated details are intended to assist CAD drafting and must be reviewed and approved by a qualified structural engineer before construction. Ambiguous or missing schedule data (such as cover or hook assumptions) is explicitly flagged in the JSON report instead of fabricated.
 
-## Features
+## Supported Platforms & Python Version
 
-- **Workflow switch (`build_template` in `config.md`)** — controls the pre-build stage:
-  - `false` (default): do not edit the drawing; produce a detailed junior-engineer manual drawing brief (confirmed dimensions/reinforcement, missing-data flags, layer table, step-by-step plan/section instructions and QA checklist).
-  - `true`: run the data-readiness check first, then build/update the embedded template only if every required value is available; otherwise stop without editing and report exactly what is missing.
-- **No fabricated defaults** — missing cover, bar spacing, column outline, top reinforcement status, levels or BBS marks are reported as missing instead of invented.
-- **In-place template updates** — edits only the requested member's `REBAR_DETAIL_<member>` block definition; no block reference/INSERT is created, moved, or removed, and all modelspace entities remain untouched (`added_handles` and `removed_handles` stay empty).
-- **Automatic backups & verification** — backs up the original drawing under `.tmp/backups/`, runs DXF audit checks, and verifies DWG round-trip reloads.
-- **Native DWG & DXF support** — converts `.dwg` ↔ `.dxf` automatically via **ODA File Converter** + **Xvfb** (headlessly on Linux) and writes back over the same `.dwg` path.
-- **PDF schedule extraction** — parses Foundation Schedule data and BBS bar marks (when present) using `pdftotext -layout` with `pypdf` fallback.
-- **Enforced CAD layer standard** — reads `config.md` before every edit via `layer_config.py`. Reuses existing mapped layers without modifying their color/linetype (reporting mismatches as warnings) and never creates ad-hoc entity layers like `REBAR_DETAIL_F1`.
-- **Template-only output** — saves the grouped detail as an embedded `REBAR_DETAIL_<member>` block definition for manual insertion in AutoCAD; the placement/collision/INSERT functionality is intentionally removed.
-- **Clean, prompt-gated output** — defaults to **diagram + real `DIMENSION` entities only** (plan + section). Notes, assumptions, subtitles, and BBS tables are added only when explicitly requested in the prompt.
+- **Operating systems:** Windows 10/11 (PowerShell or cmd) and Linux (Bash/POSIX)
+- **Python version:** **Python 3.12 recommended** (tested baseline; minimum supported is Python 3.10+)
+- **Core architecture:** OpenCode instructions orchestrate workflows; Python (`rebar_detailer` + `.opencode/tools`) handles all cross-platform path resolution, validation, conversion, extraction, drafting, and diagnostics.
+- **Interpreter rule:** Always run commands through the project virtual environment (`.venv\Scripts\python.exe` on Windows, `.venv/bin/python` on Linux). The CLI refuses to silently fall back to an unrelated global Python installation when `.venv` is missing or invalid.
 
-## Project Structure
+## Setup
 
-```text
-.
-├── AGENTS.md                               # Project workflow rules for OpenCode
-├── config.md                               # Single source of truth for CAD layers & object mapping
-├── compose.yaml                            # Docker Compose service (mounts drawings, .tmp/, and ODA)
-├── Dockerfile                              # Container image with Python, poppler-utils, Xvfb & Qt/XCB libs
-├── .dockerignore                           # Excludes .tmp/, CAD files, and caches from image build
-├── opencode.jsonc                          # OpenCode config registering /detail-reinforcement
-├── requirements.txt                        # Python dependencies
-└── .opencode/
-    ├── commands/
-    │   └── detail-reinforcement.md         # Slash command template for OpenCode
-    └── tools/
-        ├── request_pipeline.py             # End-to-end pipeline (PDF + drawing + prompt → in-place update)
-        ├── resolve_request.py              # Parses a raw message into PDF path, drawing path, and prompt
-        ├── extract_inputs.py               # Extracts text and foundation schedule specs from PDFs
-        ├── detail_readiness.py             # Pre-build readiness checks + junior-engineer manual drawing brief
-        ├── layer_config.py                 # Loads and enforces layer mappings and workflow settings from config.md
-        ├── convert_dwg.py                  # DWG ↔ DXF conversion via ODA File Converter + Xvfb
-        ├── repair_structural_dxf.py        # Structural DXF cleanup/repair helper
-        └── update_existing_reinforcement.py # Builds and saves the template-only detail block definition
+### Windows (PowerShell)
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m rebar_detailer doctor
 ```
 
-Runtime artifacts (`.tmp/backups/`, `.tmp/conversion/`, `.tmp/requests/`) are created automatically under `.tmp/` and excluded via `.gitignore`.
-
-## Prerequisites
-
-### Python packages
-
-- Python 3.10+
-- Install dependencies:
+### Linux / macOS (Bash)
 
 ```bash
-pip install -r requirements.txt
+python3.12 -m venv .venv
+source .venv/bin/activate
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m rebar_detailer doctor
 ```
 
-This installs:
+`requirements.txt` installs:
 - `ezdxf>=1.3.0`
 - `pypdf>=4.0.0`
 
-### System tools (recommended / required for DWG)
+> Do **not** rely on automatic package installation during agent runs. Install dependencies once into `.venv`, then use the exact `.venv` interpreter for every command.
 
-- **`pdftotext` / `pdfinfo`** (`poppler-utils`) — preferred for layout-preserving PDF schedule extraction (`pypdf` is used as a fallback if unavailable).
-- **ODA File Converter + Xvfb** — required for `.dwg` input/output on Linux. The converter is discovered automatically from:
-  1. `ODA_FILE_CONVERTER` / `XVFB_BIN` environment variables
-  2. `PATH`
-  3. `~/.local/opt/oda-file-converter` and `~/.local/opt/xvfb`
-  4. `/opt/oda-file-converter`
+### External Tools
 
-## Docker
+#### PDF extraction (`pdftotext` — optional)
+- On Linux: install `poppler-utils` (`sudo apt install poppler-utils`) for layout-preserving table extraction via `pdftotext -layout`.
+- On Windows or when `pdftotext` is absent: `pypdf` is used automatically as a fallback.
 
-The container packages Python 3.12, `ezdxf`, `pypdf`, `poppler-utils`, `Xvfb`, and the Qt6/XCB/OpenGL runtime libraries needed by ODA File Converter. Because ODA File Converter is proprietary, it is mounted read-only from the host at runtime instead of baked into the image (required only for `.dwg` files).
+#### ODA File Converter (required only for native `.dwg` files)
+Native `.dwg` files are **never** passed directly to `ezdxf`. Both Windows and Linux use ODA File Converter to round-trip `.dwg` ↔ `.dxf`:
 
-### Build
+- **Windows:**
+  - Install ODA File Converter (standard path under `C:\Program Files\ODA\ODAFileConverter*\ODAFileConverter.exe`).
+  - **Xvfb is not required on Windows.**
+  - Discovered automatically from:
+    1. `ODA_FILE_CONVERTER` environment variable
+    2. `PATH`
+    3. `%PROGRAMFILES%\ODA\ODAFileConverter*\ODAFileConverter.exe`
+    4. `%PROGRAMFILES(X86)%\ODA\ODAFileConverter*\ODAFileConverter.exe`
+    5. `%LOCALAPPDATA%\Programs\ODA\ODAFileConverter*\ODAFileConverter.exe` (and `%LOCALAPPDATA%\ODA\...`)
+- **Linux / POSIX:**
+  - Install ODA File Converter and `xvfb` (`sudo apt install xvfb`).
+  - Discovered automatically from:
+    1. `ODA_FILE_CONVERTER` / `XVFB_BIN` environment variables
+    2. `PATH`
+    3. `~/.local/opt/oda-file-converter/ODAFileConverter` and `~/.local/opt/xvfb/Xvfb`
+    4. `/opt/oda-file-converter/ODAFileConverter` and `/usr/bin/ODAFileConverter`
 
-```bash
-docker compose build
-# or: docker build -t autocad-rebar-automation .
+Override explicitly if installed in a custom directory:
+
+```powershell
+# Windows (PowerShell)
+$env:ODA_FILE_CONVERTER = "C:\path\to\ODAFileConverter.exe"
 ```
 
-### Run with Docker Compose
-
-Pass the host directory containing your PDF and drawing via `WORK_DIR` (updated in place), and optionally override `ODA_DIR` if ODA File Converter is installed somewhere other than `~/.local/opt/oda-file-converter`:
-
 ```bash
-WORK_DIR=/path/to/your/drawings docker compose run --rm rebar-pipeline \
-  --pdf /data/schedule.pdf \
-  --drawing /data/footings.dwg \
-  --prompt "create the detailed reinforcement template for F1"
+# Linux (Bash)
+export ODA_FILE_CONVERTER="/path/to/ODAFileConverter"
+export XVFB_BIN="/usr/bin/Xvfb"
 ```
 
-### Run with `docker run`
+## Input Requirements
 
-```bash
-# DXF (no ODA mount needed)
-docker run --rm \
-  -v /path/to/your/drawings:/data \
-  -v "$PWD/.tmp:/app/.tmp" \
-  autocad-rebar-automation \
-  --pdf /data/schedule.pdf \
-  --drawing /data/footings.dxf \
-  --prompt "create the detailed reinforcement template for F1"
-
-# DWG (mount host ODA File Converter read-only)
-docker run --rm \
-  -v /path/to/your/drawings:/data \
-  -v "$PWD/.tmp:/app/.tmp" \
-  -v "$HOME/.local/opt/oda-file-converter:/opt/oda-file-converter:ro" \
-  autocad-rebar-automation \
-  --pdf /data/schedule.pdf \
-  --drawing /data/footings.dwg \
-  --prompt "create the detailed reinforcement template for F1"
-```
-
-To keep host file ownership on updated drawings and `.tmp/` reports, add `--user "$(id -u):$(id -g)"` (compose: `user: "${UID:-1000}:${GID:-1000}"`).
-
-To run one of the standalone helper scripts inside the container, override the entrypoint:
-
-```bash
-docker compose run --rm --entrypoint python3 rebar-pipeline .opencode/tools/layer_config.py
-```
+- **PDF schedule (`.pdf`):** must exist, be readable, have a `.pdf` extension, and contain a valid `%PDF-` header. Relative paths resolve against `--base-dir` (or current working directory). Paths with spaces are supported.
+- **CAD drawing (`.dxf` or `.dwg`):** must exist, be readable, and match its actual content signature:
+  - Native DWG files are detected by their `AC10xx` header. A DWG file renamed to `.dxf` is rejected (`INVALID_DWG_DXF`) instead of being passed to `ezdxf`.
+  - DXF files must contain valid ASCII DXF (`0/SECTION`, `999/...`) or binary DXF headers.
+  - When a DWG is supplied, ODA availability is verified **before** extraction or inspection runs.
 
 ## Usage
 
-> **Mode note:** `build_template = false` is the default in `config.md`, so the commands below
-> generate a manual drawing brief and leave the drawing untouched. Set `build_template = true`
-> in `config.md` when you want the pipeline to create/update the embedded template (it will still
-> stop before editing if any required data is missing).
+> **Mode note:** `build_template = false` is the default in `config.md`, so the commands below generate a manual drawing brief and leave the drawing untouched. Set `build_template = true` in `config.md` to create/update the embedded template (still blocked automatically if any required engineering data is missing).
 
-### Option 1: Direct CLI (raw message)
+### Windows (PowerShell)
 
-Pass the PDF path, existing drawing path, and natural-language prompt in one message:
+```powershell
+# Diagnostics
+.venv\Scripts\python.exe -m rebar_detailer doctor
 
-```bash
-python3 .opencode/tools/request_pipeline.py \
-  --raw '"/path/to/schedule.pdf" "/path/to/footings.dwg" create the detailed reinforcement template for F1'
+# Preflight only (no pipeline execution, no drawing edits)
+.venv\Scripts\python.exe -m rebar_detailer preflight `
+  --pdf "C:\path\with spaces\schedule.pdf" `
+  --drawing "C:\path\with spaces\footings.dwg"
+
+# Full run (explicit flags)
+.venv\Scripts\python.exe -m rebar_detailer run `
+  --pdf "C:\path\with spaces\schedule.pdf" `
+  --drawing "C:\path\with spaces\footings.dwg" `
+  --prompt "create the detailed reinforcement template for F1"
 ```
 
-### Option 2: Direct CLI (explicit flags)
+### Linux / macOS (Bash)
 
 ```bash
-python3 .opencode/tools/request_pipeline.py \
-  --pdf /path/to/schedule.pdf \
-  --drawing /path/to/footings.dwg \
-  --prompt "create the detailed reinforcement template for F1" \
-  --member F1 \
-  --config config.md
+# Diagnostics
+.venv/bin/python -m rebar_detailer doctor
+
+# Preflight only (no pipeline execution, no drawing edits)
+.venv/bin/python -m rebar_detailer preflight \
+  --pdf "/path/with spaces/schedule.pdf" \
+  --drawing "/path/with spaces/footings.dwg"
+
+# Full run (explicit flags)
+.venv/bin/python -m rebar_detailer run \
+  --pdf "/path/with spaces/schedule.pdf" \
+  --drawing "/path/with spaces/footings.dwg" \
+  --prompt "create the detailed reinforcement template for F1"
+
+# Full run (raw message)
+.venv/bin/python -m rebar_detailer run \
+  --raw '"/path/schedule.pdf" "/path/footings.dwg" create the detailed reinforcement template for F1'
 ```
 
-### Option 3: Inside OpenCode
-
-Use the registered slash command:
+### Inside OpenCode
 
 ```text
 /detail-reinforcement "/path/to/schedule.pdf" "/path/to/footings.dwg" create the detailed reinforcement template for F1
 ```
 
-## Output Style & Prompt-Gated Options
+## CLI Subcommands
 
-By default, the generated `REBAR_DETAIL_<member>` block definition (embedded template) contains **the reinforcement diagram and dimensions only**. No block reference is inserted; use AutoCAD's block insert command to place `REBAR_DETAIL_<member>` if you want it on the sheet.
-
-- **Plan view**: concrete outline, cover offset line, detected column outline + hatch, representative schematic bars with hooks/dots, real DXF `DIMENSION` entities (on the `DIM` layer), elevation/T.O.F marker (when present in the drawing or prompt), bar call-outs with underlined leaders, compact U-bar shape sketches, section marks, title, and scale.
-- **Section view**: concrete outline, column stub, U-bars + transverse bar dots, thickness/width/column `DIMENSION` entities, cover annotation, T.O.F marker (when a value exists), bar call-outs, title, and scale.
-
-Bar call-outs follow `N-Tdia-mark-spacing B1` when a real BBS mark number is found in the PDF, and `N-Tdia-spacing B1` otherwise (no invented mark numbers).
-
-Optional elements are **off by default** and enabled only when your prompt asks for them:
-
-| Extra element | Trigger keywords in prompt |
+| Command | Purpose |
 | --- | --- |
-| Notes / assumptions / subtitle | `notes`, `assumptions`, `remarks`, `comments`, `wordings`, `verbose`, `explain`, `subtitle` |
-| Bar Bending Schedule (BBS) table | `BBS`, `bar bending schedule`, `bending schedule`, `bar schedule` |
-| Plan-only output (skip section) | `plan only`, `no section` |
+| `doctor` (alias `env`) | Detect OS/shell, validate `.venv` Python, version, installed packages, and external tools |
+| `preflight` | Validate PDF signature, DWG/DXF content format, `config.md`, and ODA availability |
+| `resolve` | Parse a raw user message into PDF path, drawing path, and prompt |
+| `layers` | Print active `config.md` layer mappings and `build_template` flag |
+| `extract` | Extract PDF text and parsed Foundation Schedule rows |
+| `convert` | Convert DWG ↔ DXF via ODA File Converter (`--to-dwg` for DXF → DWG) |
+| `run` | Run bootstrap → preflight → readiness check → manual brief or template build |
 
-## Layer & Workflow Configuration (`config.md`)
+Legacy standalone scripts under `.opencode/tools/` (such as `request_pipeline.py`, `convert_dwg.py`, `layer_config.py`, `resolve_request.py`, `extract_inputs.py`, `repair_structural_dxf.py`, `update_existing_reinforcement.py`) remain available for backward compatibility.
 
-All entity layers and the workflow mode are governed by `config.md`:
+## Error Codes & Troubleshooting
 
-- **Existing mapped layer found** (case/punctuation-insensitive, including aliases in `Also matches`): reused verbatim without altering its color or linetype. Property differences are logged under `layer_warnings`.
-- **Mapped layer missing**: created with the Color/ACI and Line Type specified in `config.md`. Unavailable linetypes fall back to `Continuous` with a warning.
-- **Missing or invalid `config.md`**: execution stops before touching any drawing.
+All deterministic failures return structured JSON with `ok: false`, `error_code`, `message`, `retryable: false`, and an actionable `hint` (plus `setup_command` for environment errors).
 
-### `build_template` flag
+| Error Code | Exit Code | Cause & Resolution |
+| --- | ---: | --- |
+| `PYTHON_NOT_FOUND` | 11 | Project `.venv` interpreter missing. Run the printed `setup_command` to create `.venv` and install `requirements.txt`. |
+| `ENVIRONMENT_NOT_READY` | 10 | Invalid project root, broken `.venv` interpreter, unsupported Python version (`<3.10`), or missing `config.md`. |
+| `DEPENDENCY_MISSING` | 12 | Required package in `requirements.txt` missing or outdated in `.venv`. Run the printed `setup_command`. |
+| `INPUT_FILE_NOT_FOUND` | 20 | Supplied PDF or drawing path does not exist. Confirm the exact path with the user (do not search drives). |
+| `INVALID_PDF` | 21 | Unreadable file, wrong extension, missing `%PDF-` header, or empty/image-only PDF text. Supply a valid text-based PDF. |
+| `INVALID_DWG_DXF` | 22 | Unreadable drawing, wrong extension, invalid CAD header, or native DWG disguised as `.dxf`. Supply a valid DXF/DWG. |
+| `CONVERTER_NOT_FOUND` | 30 | Native DWG requires ODA File Converter (and Xvfb on Linux). Install it or set `ODA_FILE_CONVERTER` / `XVFB_BIN`. |
+| `CONVERSION_FAILED` | 31 | ODA returned non-zero, timed out, or produced empty/invalid output. Inspect `message` and `details`. |
+| `PIPELINE_FAILED` | 1 | Missing member mark in prompt/schedule or unexpected verification error. Check `message` and `summary.json`. |
 
-Under **Workflow settings** in `config.md`:
+## Performance Instrumentation
 
-```markdown
-| Setting | Value | Description |
-| --- | --- | --- |
-| build_template | false | true = check data then build template if complete; false = manual drawing brief only |
-```
+Every `doctor`, `preflight`, and `run` invocation reports structured execution timings (`timings`, in seconds) and counters (`counters`) — also saved inside `.tmp/requests/<run-dir>/summary.json`:
 
-- **`false` (manual mode, default):** the drawing is not modified and no backup is written. The pipeline writes `manual_brief.md` / `manual_brief.json` under `.tmp/requests/<work-dir>/`, containing all confirmed data, a prominent missing-data list, the standard layer table, step-by-step plan and section drawing instructions with real dimensions/values, derived assumptions, and a QA checklist for a junior civil engineer. The JSON summary also embeds the structured `manual_brief`.
-- **`true` (template mode):** the pre-build readiness stage runs first. Required data = footing width/length/thickness, cover, bottom reinforcement (both directions, diameter + spacing), top reinforcement (provided or explicitly marked none in schedule), column outline inside the footing in the drawing, and target footing label/footprint. If anything required is missing, the drawing is not edited; the summary returns `status: "blocked_missing_data"`, `ok: false`, and `missing_data` / `missing_required_for_template` with instructions. Only when complete does it create/update the template block definition.
-- **Never fabricated:** missing cover, spacing, column defaults, mismatched bar tokens, absent top-bar directions, T.O.F levels or BBS marks are flagged rather than guessed.
+- `environment_bootstrap_s` — OS/shell detection, project root check, external tool discovery
+- `dependency_validation_s` — Python version and `requirements.txt` check
+- `file_validation_s` — PDF/drawing existence, readability, header inspection, converter readiness
+- `dwg_conversion_s` — ODA File Converter execution time (0 when input is DXF)
+- `document_extraction_s` — PDF text extraction (`pdftotext` or `pypdf`) and schedule parsing
+- `drawing_inspection_s` — read-only inspection of footing/column/level data
+- `ai_processing_s` — reserved for AI orchestration duration (`0.0` in standalone CLI runs)
+- `total_pipeline_s` — total wall-clock pipeline execution time
+- `retry_count`, `failed_command_count`, `command_count` — subprocess retry/failure counts
 
-Inspect the active layer mapping and flag at any time:
+No API keys, credentials, or raw PDF document contents are written into timing logs.
+
+## Docker
+
+The container sets `REBAR_ALLOW_SYSTEM_PYTHON=1` explicitly because Python 3.12 and dependencies are baked directly into the image without a `.venv`.
 
 ```bash
-python3 .opencode/tools/layer_config.py
+# Build
+docker compose build
+
+# Run with Docker Compose (DXF or DWG; mount host ODA for DWG)
+WORK_DIR=/path/to/your/drawings docker compose run --rm rebar-pipeline run \
+  --pdf /data/schedule.pdf \
+  --drawing /data/footings.dwg \
+  --prompt "create the detailed reinforcement template for F1"
 ```
 
-## Standalone Tools
+```bash
+# Run with docker run (DXF)
+docker run --rm \
+  -v /path/to/your/drawings:/data \
+  -v "$PWD/.tmp:/app/.tmp" \
+  autocad-rebar-automation run \
+  --pdf /data/schedule.pdf \
+  --drawing /data/footings.dxf \
+  --prompt "create the detailed reinforcement template for F1"
+```
 
-Each helper script under `.opencode/tools/` can also be run individually for debugging or custom workflows:
+## Project Structure
 
-| Script | Example usage |
-| --- | --- |
-| `resolve_request.py` | `python3 .opencode/tools/resolve_request.py --raw '"in.pdf" "in.dwg" detail F1'` |
-| `extract_inputs.py` | `python3 .opencode/tools/extract_inputs.py /path/to/schedule.pdf` |
-| `convert_dwg.py` | `python3 .opencode/tools/convert_dwg.py in.dwg --output out.dxf` (add `--to-dwg` for DXF → DWG) |
-| `repair_structural_dxf.py` | `python3 .opencode/tools/repair_structural_dxf.py in.dxf --output clean.dxf --report repair.json` |
-| `update_existing_reinforcement.py` | `python3 .opencode/tools/update_existing_reinforcement.py in.dxf --member F1 --spec spec.json --report report.json` |
+```text
+.
+├── AGENTS.md                                # Cross-platform OpenCode rules
+├── config.md                                # Single source of truth for CAD layers & build_template flag
+├── compose.yaml                             # Docker Compose service
+├── Dockerfile                               # Python 3.12 + poppler-utils + Xvfb + Qt/XCB runtime
+├── opencode.jsonc                           # OpenCode /detail-reinforcement command config
+├── requirements.txt                         # Python dependencies
+├── rebar_detailer/
+│   ├── __init__.py
+│   └── __main__.py                          # Unified cross-platform CLI (python -m rebar_detailer)
+├── .opencode/
+│   ├── commands/
+│   │   └── detail-reinforcement.md          # Slash command workflow template
+│   └── tools/
+│       ├── env_bootstrap.py                 # OS/shell/.venv/dep/tool readiness validator
+│       ├── input_preflight.py               # PDF & DWG/DXF signature + converter preflight
+│       ├── errors.py                        # Failure category constants & PipelineError
+│       ├── telemetry.py                     # Lightweight timing & counter metrics
+│       ├── subprocess_runner.py             # Safe shell=False subprocess helper
+│       ├── convert_dwg.py                   # Cross-platform ODA File Converter integration
+│       ├── resolve_request.py               # Cross-platform raw message path parser
+│       ├── extract_inputs.py                # PDF text & foundation schedule extraction
+│       ├── detail_readiness.py              # Pre-build readiness check + manual drawing brief
+│       ├── layer_config.py                  # Enforces config.md layer standard & workflow flag
+│       ├── repair_structural_dxf.py         # Structural DXF cleanup/repair helper
+│       ├── request_pipeline.py              # End-to-end pipeline
+│       └── update_existing_reinforcement.py # Builds & saves template-only REBAR_DETAIL_<member> block
+├── tests/                                   # Cross-platform unittest suite (mocked OS/ODA)
+└── .github/workflows/tests.yml              # Windows + Linux Python 3.12 CI test matrix
+```
 
-## Verification & Safety Checklist
+## Running Tests
 
-After each run, inspect the JSON summary (also saved under `.tmp/requests/<run-dir>/summary.json`):
+```bash
+# Linux
+.venv/bin/python -m unittest discover -s tests -v
+```
 
-- `ok`: `true` (manual brief generated or template built successfully); `false` when template mode is blocked by missing data or verification fails
-- `mode`: `manual_brief` or `template_build`; `build_template`: matches `config.md`; `status`: `manual_brief_generated` / `blocked_missing_data` / `template_built` / `template_verification_failed`
-- `ready_to_draw_manually` and `ready_to_build_template`: readiness flags
-- `missing_data`: every missing/unconfirmed value with label, reason, how to supply, severity and block flags; in manual mode read `manual_brief_path` (`manual_brief.md`)
-- In template mode: `template_only`: `true`; `template_present_after_reload`: `true`; `template_entity_count`: greater than 0; `added_handles`: `[]` and `removed_handles`: `[]` (no modelspace entity created, moved, or removed); `audit_errors`: `0`; `original_backup` points to the untouched pre-edit copy under `.tmp/backups/`
-- `layers_used` and `block_entity_layers_verified`: contain only mapped standard layers from `config.md`
-- `detail_options`, `column_source`, `level_info`, `layer_warnings`, and `assumptions`: reviewed for any flagged defaults or ambiguities
+```powershell
+# Windows (PowerShell)
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+## Output Style, Layers & Safety Guarantees
+
+- **`build_template = false` (default):** manual drawing brief only; drawing is never modified.
+- **`build_template = true`:** pre-build readiness check runs first; missing required data stops execution (`status: "blocked_missing_data"`, `ok: false`). When complete, only the embedded `REBAR_DETAIL_<member>` block definition is added/updated (no INSERT created, modelspace handles untouched, original backed up under `.tmp/backups/`).
+- **No fabricated values:** missing cover, spacing, column outline, top bars, levels, or BBS marks are flagged rather than invented.
+- **Layer standard (`config.md`):** existing mapped layers are reused unchanged (property differences reported in `layer_warnings`); ad-hoc entity layers are never created.
+- **Prompt-gated extras:** default output is diagram + real `DIMENSION` entities only. Optional notes/assumptions/subtitle require keywords such as `notes`, `assumptions`, `remarks`, `comments`, `wordings`, `verbose`, `explain`, `subtitle`; BBS table requires `BBS` / `bar bending schedule` / `bending schedule` / `bar schedule`; plan-only requires `plan only` / `no section`.
 
 ## Git Hygiene
 

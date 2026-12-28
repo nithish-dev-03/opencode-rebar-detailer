@@ -3,6 +3,7 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DEBIAN_FRONTEND=noninteractive \
+    REBAR_ALLOW_SYSTEM_PYTHON=1 \
     ODA_FILE_CONVERTER=/opt/oda-file-converter/ODAFileConverter \
     XVFB_BIN=/usr/bin/Xvfb
 
@@ -43,11 +44,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY AGENTS.md config.md opencode.jsonc ./
 COPY .opencode ./.opencode
+COPY rebar_detailer ./rebar_detailer
 
 RUN mkdir -p /app/.tmp/backups /app/.tmp/conversion /app/.tmp/requests
 
 # Default workspace mount point for input PDFs and DXF/DWG drawings
 VOLUME ["/data"]
 
-ENTRYPOINT ["python3", ".opencode/tools/request_pipeline.py"]
-CMD ["--help"]
+ENTRYPOINT ["python3", "-m", "rebar_detailer"]
+CMD ["run", "--help"]

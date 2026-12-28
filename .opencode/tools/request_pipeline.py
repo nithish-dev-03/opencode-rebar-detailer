@@ -19,26 +19,39 @@ Usage:
 import argparse
 import json
 import math
+import platform
 import re
 import shutil
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parent.parent
-sys.path.insert(0, str(HERE))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
 import ezdxf  # noqa: E402
 
-from convert_dwg import dwg_to_dxf, dxf_to_dwg  # noqa: E402
+from convert_dwg import detect_cad_content_format, dwg_to_dxf, dxf_to_dwg  # noqa: E402
 from detail_readiness import assess_readiness, save_manual_brief  # noqa: E402
+from env_bootstrap import inspect_environment  # noqa: E402
+from errors import (  # noqa: E402
+    INVALID_DWG_DXF,
+    PIPELINE_FAILED,
+    PipelineError,
+    error_payload,
+    exit_code_for,
+)
 from extract_inputs import (  # noqa: E402
     extract_pdf, is_none_token, parse_bar_spec, parse_bbs_rows, parse_footing_schedule, safe_json,
 )
+from input_preflight import run_preflight  # noqa: E402
 from layer_config import build_template_enabled, load_layer_config  # noqa: E402
 from repair_structural_dxf import repair  # noqa: E402
 from resolve_request import resolve  # noqa: E402
+from telemetry import RunMetrics  # noqa: E402
 from update_existing_reinforcement import (  # noqa: E402
     find_column_rect,
     find_level_info,
@@ -149,18 +162,32 @@ def _make_bar(bar, role, direction, span, dist, cover, thickness, tag, layer_off
     return out
 
 
-def build_spec(pdf_path, prompt, member):
+def build_spec(pdf_path, prompt, member, *, metrics=None):
     pdf_path = Path(pdf_path).resolve()
-    info = extract_pdf(pdf_path)
+    if metrics is not None:
+        with metrics.measure("document_extraction_s"):
+            info = extract_pdf(pdf_path, metrics=metrics)
+    else:
+        info = extract_pdf(pdf_path)
     text = info.get("text", "")
+    if info.get("error_code") and not text.strip():
+        raise PipelineError(
+            info["error_code"],
+            info.get("error") or f"Could not extract text from PDF: {pdf_path.name}",
+            hint="Verify the PDF contains selectable text (not corrupted or image-only).",
+            details={"pdf": str(pdf_path), "method": info.get("method")},
+        )
     rows = parse_footing_schedule(text)
     wanted = norm_id(member)
     row = next((r for r in rows if norm_id(r["member"]) == wanted), None)
     if row is None:
         available = sorted({r["member"] for r in rows})
-        raise RuntimeError(
+        raise PipelineError(
+            PIPELINE_FAILED,
             f"No footing schedule row for '{member}' was found in {pdf_path.name}. "
-            f"Foundation schedule marks detected: {available or 'none'}."
+            f"Foundation schedule marks detected: {available or 'none'}.",
+            hint="Confirm the requested member mark exists in the PDF Foundation Schedule.",
+            details={"detected_members": available},
         )
     cover, cover_source, cover_assumed = parse_cover(prompt, text)
     W, L, T = float(row["width_mm"]), float(row["length_mm"]), float(row["thickness_mm"])
@@ -298,13 +325,26 @@ def _verify_dxf(path, block_name):
     }
 
 
-def _prepare_working_dxf(drawing, work, is_dwg):
+def _assert_not_native_dwg(path):
+    """Safety invariant: never pass native DWG content directly to ezdxf."""
+    fmt = detect_cad_content_format(path)
+    if fmt["format"] == "dwg":
+        raise PipelineError(
+            INVALID_DWG_DXF,
+            f"Refusing to pass native DWG file '{path}' directly to ezdxf.",
+            hint="Convert DWG to DXF using ODA File Converter first.",
+            details={"detected_format": fmt["format"], "header": fmt.get("header")},
+        )
+
+
+def _prepare_working_dxf(drawing, work, is_dwg, *, metrics=None):
     """Return (readable_dxf_path, conv_in_or_None, repaired_input)."""
     if is_dwg:
         working_dxf = work / "source.dxf"
-        conv_in = dwg_to_dxf(drawing, working_dxf)
+        conv_in = dwg_to_dxf(drawing, working_dxf, metrics=metrics)
         readable = working_dxf
         repaired = False
+        _assert_not_native_dwg(readable)
         try:
             ezdxf.readfile(str(readable))
         except Exception:
@@ -314,6 +354,7 @@ def _prepare_working_dxf(drawing, work, is_dwg):
             repaired = True
         return readable, conv_in, repaired
     readable = drawing
+    _assert_not_native_dwg(readable)
     repaired = False
     try:
         ezdxf.readfile(str(readable))
@@ -425,22 +466,68 @@ def _base_summary_fields(pdf, drawing, config_file, spec, readiness):
     }
 
 
-def process_request(pdf, drawing, prompt, member=None, config_path=None):
-    pdf = Path(pdf).expanduser().resolve()
-    drawing = Path(drawing).expanduser().resolve()
-    if not pdf.is_file():
-        raise SystemExit(f"PDF not found: {pdf}")
-    if not drawing.is_file():
-        raise SystemExit(f"Drawing not found: {drawing}")
-    if pdf.suffix.lower() != ".pdf":
-        raise SystemExit(f"Expected a PDF input, got: {pdf}")
-    if drawing.suffix.lower() not in (".dxf", ".dwg"):
-        raise SystemExit(f"Expected a DXF or DWG drawing, got: {drawing}")
+def process_request(
+    pdf,
+    drawing,
+    prompt,
+    member=None,
+    config_path=None,
+    *,
+    base_dir=None,
+    metrics=None,
+    preflight_result=None,
+):
+    run_metrics = metrics or RunMetrics()
+    total_start = time.perf_counter()
+
+    def _finalize_metrics():
+        run_metrics.add_duration("total_pipeline_s", time.perf_counter() - total_start)
+        return run_metrics.timings_dict(), run_metrics.counters_dict()
+
+    preflight = preflight_result if preflight_result is not None else run_preflight(
+        pdf,
+        drawing,
+        base_dir=base_dir,
+        config_path=config_path,
+        check_converter=True,
+        metrics=run_metrics,
+    )
+    if not preflight["ok"]:
+        timings, counters = _finalize_metrics()
+        raise PipelineError(
+            preflight["error_code"] or PIPELINE_FAILED,
+            preflight["message"],
+            hint=preflight.get("hint"),
+            details={
+                "preflight": {
+                    "pdf_ok": preflight["pdf"]["ok"],
+                    "drawing_ok": preflight["drawing"]["ok"],
+                    "detected_format": preflight["drawing"].get("detected_format"),
+                },
+                "timings": timings,
+                "counters": counters,
+            },
+        )
+
+    pdf = Path(preflight["pdf"]["path"])
+    drawing = Path(preflight["drawing"]["path"])
+    is_dwg = bool(preflight["drawing"].get("is_dwg"))
+    preflight_meta = {
+        "pdf_ok": preflight["pdf"]["ok"],
+        "drawing_ok": preflight["drawing"]["ok"],
+        "detected_format": preflight["drawing"].get("detected_format"),
+        "dwg_version": preflight["drawing"].get("dwg_version"),
+        "is_dwg": is_dwg,
+        "converter_checked": preflight.get("converter") is not None,
+        "converter_ok": bool(preflight["converter"]["ok"]) if preflight.get("converter") else None,
+    }
 
     member = norm_id(member or member_id_from_prompt(prompt) or "")
     if not member:
-        raise SystemExit(
-            "Could not identify the member in the prompt. Mention a member such as F1, F2, F3..."
+        raise PipelineError(
+            PIPELINE_FAILED,
+            "Could not identify the member in the prompt. Mention a member such as F1, F2, F3...",
+            hint="Include a footing/member identifier (e.g. F1, F2, F3) in the prompt or pass --member.",
         )
 
     # Read config first: both layer standard and build_template flag come from config.md.
@@ -450,36 +537,43 @@ def process_request(pdf, drawing, prompt, member=None, config_path=None):
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     work = PROJECT_ROOT / ".tmp" / "requests" / f"{drawing.stem}-{member}-{stamp}"
     work.mkdir(parents=True, exist_ok=True)
-    spec = build_spec(pdf, prompt, member)
+    spec = build_spec(pdf, prompt, member, metrics=run_metrics)
     (work / "spec.json").write_text(safe_json(spec), encoding="utf-8")
 
-    is_dwg = drawing.suffix.lower() == ".dwg"
-    readable, conv_in, repaired = _prepare_working_dxf(drawing, work, is_dwg)
-    drawing_info = _inspect_drawing_path(readable, member, spec)
+    readable, conv_in, repaired = _prepare_working_dxf(drawing, work, is_dwg, metrics=run_metrics)
+    with run_metrics.measure("drawing_inspection_s"):
+        drawing_info = _inspect_drawing_path(readable, member, spec)
     (work / "drawing_inspection.json").write_text(safe_json(drawing_info), encoding="utf-8")
 
     readiness = assess_readiness(spec, drawing_info)
     (work / "readiness.json").write_text(safe_json(readiness), encoding="utf-8")
     base = _base_summary_fields(pdf, drawing, config_file, spec, readiness)
     warnings = []
+    plat_info = {"system": platform.system(), "release": platform.release(), "machine": platform.machine()}
 
     # ---------------- Manual drawing brief mode (default when flag is false) ----------------
     if not build_template:
         brief, _md = save_manual_brief(
             work, member, spec, readiness, drawing_info, layer_config, pdf, drawing
         )
+        timings, counters = _finalize_metrics()
         summary = {
             "ok": True,
+            "error_code": None,
             "status": "manual_brief_generated",
             "mode": "manual_brief",
             "build_template": False,
             "drawing_modified": False,
             "template_built": False,
+            "platform": plat_info,
+            "preflight": preflight_meta,
             "drawing_inspection": drawing_info,
             "manual_brief_path": str(work / "manual_brief.md"),
             "manual_brief_json": str(work / "manual_brief.json"),
             "manual_brief": brief,
             "warnings": warnings,
+            "timings": timings,
+            "counters": counters,
             "work_dir": str(work),
             **base,
         }
@@ -492,19 +586,25 @@ def process_request(pdf, drawing, prompt, member=None, config_path=None):
     # ---------------- Template build mode: stop before editing if data is missing ----------------
     if not readiness["ready_to_build_template"]:
         missing_labels = [i["label"] for i in readiness["missing_required_for_template"]]
+        timings, counters = _finalize_metrics()
         summary = {
             "ok": False,
+            "error_code": None,
             "status": "blocked_missing_data",
             "mode": "template_build",
             "build_template": True,
             "drawing_modified": False,
             "template_built": False,
+            "platform": plat_info,
+            "preflight": preflight_meta,
             "message": (
                 "Template creation was stopped before editing the drawing. Missing required data: "
                 + "; ".join(missing_labels)
             ),
             "drawing_inspection": drawing_info,
             "warnings": warnings,
+            "timings": timings,
+            "counters": counters,
             "work_dir": str(work),
             **base,
         }
@@ -519,18 +619,20 @@ def process_request(pdf, drawing, prompt, member=None, config_path=None):
     if is_dwg:
         update_report = update_drawing(readable, member, spec, work / "update_report.json", config_path)
         if not update_report.get("template_present_after_reload"):
-            raise RuntimeError("Detail template block was not found after saving the working DXF.")
+            raise PipelineError(PIPELINE_FAILED, "Detail template block was not found after saving the working DXF.")
         block_name = update_report["block"]
         # Write the edited DXF back over the original DWG.
-        conv_out = dxf_to_dwg(readable, drawing, version=conv_in.get("version"))
+        conv_out = dxf_to_dwg(readable, drawing, version=conv_in.get("version"), metrics=run_metrics)
         # Verify the DWG round trip by converting it once more and reopening.
         verify_dxf = work / "verify.dxf"
-        conv_verify = dwg_to_dxf(drawing, verify_dxf)
+        conv_verify = dwg_to_dxf(drawing, verify_dxf, metrics=run_metrics)
+        _assert_not_native_dwg(verify_dxf)
         verified = _verify_dxf(verify_dxf, block_name)
         if not verified.get("template_present"):
             shutil.copy2(original_backup, drawing)
-            raise RuntimeError(
-                "DWG verification failed (detail template block missing after round trip); original DWG was restored from backup."
+            raise PipelineError(
+                PIPELINE_FAILED,
+                "DWG verification failed (detail template block missing after round trip); original DWG was restored from backup.",
             )
         if verified.get("modelspace_entities") != update_report.get("modelspace_entities_after"):
             warnings.append(
@@ -560,10 +662,14 @@ def process_request(pdf, drawing, prompt, member=None, config_path=None):
         if repaired:
             shutil.copy2(readable, drawing)
         block_name = update_report["block"]
+        _assert_not_native_dwg(drawing)
         verified = _verify_dxf(drawing, block_name)
         if not verified.get("template_present"):
             shutil.copy2(original_backup, drawing)
-            raise RuntimeError("Saved DXF verification failed (detail template block missing); original DXF was restored.")
+            raise PipelineError(
+                PIPELINE_FAILED,
+                "Saved DXF verification failed (detail template block missing); original DXF was restored.",
+            )
         report = {
             "drawing": str(drawing),
             "drawing_format": "dxf",
@@ -583,13 +689,17 @@ def process_request(pdf, drawing, prompt, member=None, config_path=None):
         and report["verification"].get("template_present")
         and report["verification"].get("audit_errors", 0) == 0
     )
+    timings, counters = _finalize_metrics()
     summary = {
         "ok": ok,
+        "error_code": None if ok else PIPELINE_FAILED,
         "status": "template_built" if ok else "template_verification_failed",
         "mode": "template_build",
         "build_template": True,
         "drawing_modified": True,
         "template_built": bool(update_report.get("template_present_after_reload")),
+        "platform": plat_info,
+        "preflight": preflight_meta,
         "original_backup": str(original_backup),
         "column_source": report["update"].get("column_source"),
         "level_info": report["update"].get("level_info"),
@@ -617,6 +727,8 @@ def process_request(pdf, drawing, prompt, member=None, config_path=None):
         "layer_warnings": report["update"].get("layer_warnings", []),
         "block_entity_layers_verified": report["verification"].get("block_entity_layers", []),
         "warnings": warnings,
+        "timings": timings,
+        "counters": counters,
         "work_dir": str(work),
         **base,
     }
@@ -635,24 +747,60 @@ def main():
     ap.add_argument("--prompt", default="")
     ap.add_argument("--member", default=None)
     ap.add_argument("--config", default=None, help="Path to layer config.md (default: project config.md)")
+    ap.add_argument("--base-dir", default=None, help="Base directory for relative input paths (default: cwd)")
+    ap.add_argument("--skip-env-check", action="store_true", help="Skip env_bootstrap check (used when already verified)")
     args = ap.parse_args()
 
-    if args.raw:
-        r = resolve(args.raw)
-        pdf, drawing, prompt = r["pdf"], r["drawing"], r["prompt"]
-        if not pdf or not drawing:
-            raise SystemExit(
-                "Could not find both a PDF path and a DXF/DWG path in the message. "
-                "Include the full paths, e.g. \"/path/input.pdf\" \"/path/drawing.dwg\" <request>"
-            )
-    else:
-        pdf, drawing, prompt = args.pdf, args.drawing, args.prompt
-    if not pdf or not drawing:
-        raise SystemExit("Provide --pdf and --drawing, or --raw with both paths in the message.")
+    run_metrics = RunMetrics()
+    try:
+        if not args.skip_env_check:
+            env_report = inspect_environment(metrics=run_metrics)
+            if not env_report["ok"]:
+                print(json.dumps(env_report, indent=2))
+                raise SystemExit(exit_code_for(env_report["error_code"]))
 
-    summary = process_request(pdf, drawing, prompt, args.member, args.config)
-    print(json.dumps(summary, indent=2))
-    raise SystemExit(0 if summary["ok"] else 1)
+        if args.raw:
+            r = resolve(args.raw, base_dir=args.base_dir)
+            pdf, drawing, prompt = r["pdf"], r["drawing"], r["prompt"]
+            if not pdf or not drawing:
+                raise PipelineError(
+                    PIPELINE_FAILED,
+                    "Could not find both a PDF path and a DXF/DWG path in the message.",
+                    hint="Provide full or relative paths to both a .pdf schedule and a .dwg/.dxf drawing, "
+                         "or use --pdf and --drawing explicitly.",
+                )
+        else:
+            pdf, drawing, prompt = args.pdf, args.drawing, args.prompt
+        if not pdf or not drawing:
+            raise PipelineError(
+                PIPELINE_FAILED,
+                "Provide --pdf and --drawing, or --raw with both paths in the message.",
+            )
+
+        summary = process_request(
+            pdf,
+            drawing,
+            prompt,
+            args.member,
+            args.config,
+            base_dir=args.base_dir,
+            metrics=run_metrics,
+        )
+        print(json.dumps(summary, indent=2))
+        raise SystemExit(0 if summary["ok"] else 1)
+    except PipelineError as exc:
+        print(json.dumps(exc.to_dict(timings=run_metrics.timings_dict(), counters=run_metrics.counters_dict()), indent=2))
+        raise SystemExit(exit_code_for(exc.code))
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(json.dumps(error_payload(
+            PIPELINE_FAILED,
+            str(exc),
+            timings=run_metrics.timings_dict(),
+            counters=run_metrics.counters_dict(),
+        ), indent=2))
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

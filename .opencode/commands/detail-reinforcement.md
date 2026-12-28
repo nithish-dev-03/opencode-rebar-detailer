@@ -1,14 +1,22 @@
 ---
-description: Update an existing DXF/DWG in place with a reinforcement detail template block definition (REBAR_DETAIL_<member>) using a PDF schedule, the user's prompt and config.md; controlled by the build_template flag (manual drawing brief or template build), with no block reference/INSERT created or pasted
+description: Update an existing DXF/DWG in place with a reinforcement detail template block definition (REBAR_DETAIL_<member>) using a PDF schedule, the user's prompt and config.md; cross-platform via .venv + python -m rebar_detailer; controlled by build_template flag with no INSERT created or pasted
 agent: build
 ---
 User message and file paths:
 
 `$ARGUMENTS`
 
-Before drawing or updating anything: read `config.md` at the project root (general layer format
-from `/home/m269/Pictures/Screenshot 2026-12-22 201747.png`). Every object must use its mapped
-standard layer; never create ad-hoc layers such as `REBAR_DETAIL_<member>`.
+## Cross-platform execution rules (Windows + Linux)
+- Use the project virtual environment Python consistently:
+  - Windows: `.venv\Scripts\python.exe`
+  - Linux / macOS: `.venv/bin/python`
+- Never fall back silently to global Python and never auto-install packages during a run.
+- Do NOT use Unix-only commands (`which`, `head`, `tail`, `grep`, `cat`) or Bash-only operators (`&&`, `||`, `2>/dev/null`). Run one simple Python CLI command per call.
+- Native DWG files must NEVER be passed directly to `ezdxf`. ODA File Converter availability is checked before conversion (no Xvfb required on Windows; private Xvfb on Linux/POSIX).
+- If any deterministic failure occurs (`ENVIRONMENT_NOT_READY`, `PYTHON_NOT_FOUND`, `DEPENDENCY_MISSING`, `INPUT_FILE_NOT_FOUND`, `INVALID_PDF`, `INVALID_DWG_DXF`, `CONVERTER_NOT_FOUND`, `CONVERSION_FAILED`), **STOP immediately**: do not retry, do not search unrelated folders or drives, and report `error_code`, `message`, `hint`, and `setup_command` (if present).
+
+Before drawing or updating anything: read `config.md` at the project root. Every object must use its
+mapped standard layer; never create ad-hoc layers such as `REBAR_DETAIL_<member>`.
 
 Mode control — read the `build_template` flag under **Workflow settings** in `config.md`:
 - `build_template = false` (manual mode, default): the pipeline must NOT modify the drawing or
@@ -35,15 +43,16 @@ explain/subtitle; or BBS/bar bending schedule). Call-outs use `N-Tdia-mark-spaci
 a real BBS mark exists in the PDF, otherwise `N-Tdia-spacing B1`. Never fabricate levels, marks
 or cover values.
 
-Workflow:
-1. Run the pipeline with the exact user message:
-   `python3 .opencode/tools/request_pipeline.py --raw "<user message with PDF path, DXF/DWG path and prompt>"`
-   Or with parsed arguments:
-   `python3 .opencode/tools/request_pipeline.py --pdf "<pdf>" --drawing "<dxf-or-dwg>" --prompt "<prompt>"`
-2. Inspect the JSON summary:
+Workflow (strict low-overhead sequence):
+1. Run the unified CLI once with the project venv interpreter (checks environment, resolves paths, validates PDF/DWG/DXF content signatures and ODA availability, runs readiness check, executes pipeline):
+   - Windows: `.venv\Scripts\python.exe -m rebar_detailer run --raw "<user message with PDF path, DXF/DWG path and prompt>"`
+   - Linux: `.venv/bin/python -m rebar_detailer run --raw "<user message with PDF path, DXF/DWG path and prompt>"`
+   - Or explicit flags: `<venv-python> -m rebar_detailer run --pdf "<pdf>" --drawing "<dxf-or-dwg>" --prompt "<prompt>"`
+2. Inspect the JSON output:
+   - If `error_code` is non-null (`ok = false`): STOP immediately and report `error_code`, `message`, `hint`, and `setup_command` (if present). Do not retry or search drives.
    - Common: `ok`, `status`, `mode`, `build_template`, `ready_to_draw_manually`,
      `ready_to_build_template`, `missing_data` (each with reason/how_to_supply/severity),
-     `missing_required_for_template`, `assumptions`, `work_dir`.
+     `missing_required_for_template`, `assumptions`, `timings`, `counters`, `work_dir`.
    - Manual mode (`mode = manual_brief`): `drawing_modified = false`,
      `manual_brief_path` / `manual_brief` contain the full step-by-step brief. Present it
      clearly to the user, starting with missing/unconfirmed items.
@@ -57,18 +66,17 @@ Workflow:
        `block_entity_layers_verified` contain only mapped standard layers, and review
        `layers_created` / `layers_removed` / `layer_warnings`, `detail_options`,
        `column_source` and `level_info` (values reused from drawing/prompt, never fabricated).
-3. If parsing fails, inspect without editing:
-   - `python3 .opencode/tools/layer_config.py`
-   - `python3 .opencode/tools/resolve_request.py --raw "<user message>"`
-   - `python3 .opencode/tools/extract_inputs.py "<pdf>"`
-   - read `.tmp/requests/<work-dir>/spec.json`, `readiness.json`, `drawing_inspection.json`,
-     `manual_brief.md` and `summary.json`
+3. Only if diagnostics are specifically needed, run read-only checks (without editing):
+   - `<venv-python> -m rebar_detailer doctor`
+   - `<venv-python> -m rebar_detailer layers`
+   - `<venv-python> -m rebar_detailer resolve --raw "<user message>"`
+   - `<venv-python> -m rebar_detailer preflight --pdf "<pdf>" --drawing "<dxf-or-dwg>"`
    Never fabricate missing values.
 4. Report concisely:
    - Manual mode: give the complete manual drawing brief (all data needed to draw plan/section
      perfectly), state missing data prominently, and confirm the drawing was not modified.
    - Template mode: updated drawing path/format, member, template block name/entity count,
      extracted geometry and reinforcement, output mode, layers used/created/removed and warnings,
-     backup path, assumptions/flagged ambiguities, and validation (`ok`, audit errors, modelspace
-     unchanged). Do not dump verbose notes/BBS into the drawing or the reply when the user asked
-     for the diagram only.
+     backup path, assumptions/flagged ambiguities, timings/counters, and validation (`ok`, audit
+     errors, modelspace unchanged). Do not dump verbose notes/BBS into the drawing or the reply
+     when the user asked for the diagram only.
