@@ -11,7 +11,13 @@ layers (such as `REBAR_DETAIL_<member>` or `_TOP` layers) for entities.
 
 | Setting | Value | Description |
 | --- | --- | --- |
-| build_template | false | Set to true: run the data-readiness check, then build/update the embedded REBAR_DETAIL_<member> block only if every required value is available. Set to false: do not edit the drawing; generate a detailed manual drawing brief with every missing value clearly flagged. |
+| build_template | false | Set to true: run the data-readiness check, then build/update the embedded REBAR_DETAIL_<member> block into a separate output file only if preflight/repair, geometry matching, engineering validation, and readiness checks all pass. Set to false: do not edit the drawing; generate a detailed manual drawing brief with every missing value clearly flagged. |
+
+## Hardened Safety & Rule Standards
+
+- **Non-destructive repair & output:** Source DXF/DWG files are NEVER overwritten automatically. Repair/recovery uses `.opencode/tools/dxf_repair_service.py` on a separate working copy with SHA-256 verification and before/after preservation auditing (`VALID`, `RECOVERABLE`, `REPAIRED`, `PARTIALLY_RECOVERED`, `INVALID`, `RECOVERY_FAILED`). Overwriting the source drawing requires explicit `--allow-overwrite-source` opt-in and is blocked if repair was performed.
+- **Geometry matching:** `.opencode/tools/geometry_matching_service.py` scores candidates (`LWPOLYLINE`, `POLYLINE`, 4-`LINE` loops, rotated geometry, `INSERT`/nested blocks) using configurable weights, minimum confidence (`0.65`), ambiguity gap (`0.08`), and dimension tolerance (`5%`). Ambiguous or mismatched geometry stops template generation.
+- **Engineering rules:** Centralized versioned rules live in `.opencode/engineering/default_rules.yaml` (`footing_reinforcement_default` v`1.0.0`, status `requires_engineer_approval`). Output modes are `PRELIMINARY` (default), `SCHEMATIC`, and `DETAILED`; `DETAILED` mode blocks on any missing input or unapproved rule.
 
 ## Rules
 

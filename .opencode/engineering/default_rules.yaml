@@ -1,0 +1,269 @@
+rule_set:
+  id: footing_reinforcement_default
+  version: "1.0.0"
+  status: requires_engineer_approval
+  description: >
+    Centralized baseline rule set extracted from the legacy footing detailing
+    implementation. Every calculation and drafting rule is versioned and tagged
+    with its approval status. No rule below constitutes structural engineering
+    approval until reviewed and signed off by a qualified structural engineer.
+
+  rules:
+    # -------------------- Input-required engineering values --------------------
+    clear_cover:
+      value: null
+      unit: mm
+      category: engineering
+      formula: null
+      applicability: "All isolated/pad footings"
+      source: engineering_documents
+      configurable: true
+      approval_status: input_required
+      min_value: 15.0
+      max_value: 200.0
+      description: "Nominal concrete clear cover from face of footing to outer bar. Must be supplied via PDF schedule or user prompt; never defaulted."
+
+    bar_spacing:
+      value: null
+      unit: mm
+      category: engineering
+      formula: null
+      applicability: "All scheduled footing reinforcement layers"
+      source: engineering_documents
+      configurable: true
+      approval_status: input_required
+      min_value: 50.0
+      max_value: 500.0
+      description: "Center-to-center bar spacing from foundation schedule. Must be supplied; never defaulted."
+
+    bar_diameter:
+      value: null
+      unit: mm
+      category: engineering
+      formula: null
+      applicability: "All scheduled footing reinforcement layers"
+      source: engineering_documents
+      configurable: true
+      approval_status: input_required
+      min_value: 6.0
+      max_value: 50.0
+      description: "Nominal reinforcing bar diameter from foundation schedule. Must be supplied; never defaulted."
+
+    secondary_bar_offset_custom:
+      value: null
+      unit: mm
+      category: engineering
+      formula: null
+      applicability: "Optional fixed override for secondary mat offset"
+      source: null
+      configurable: true
+      approval_status: not_configured
+      description: "Explicit fixed secondary-bar offset override (mm). Not configured by default; legacy multiplier rule applies in PRELIMINARY/SCHEMATIC mode."
+
+    # -------------------- Legacy calculation rules (require review) --------------------
+    FOOTING_BAR_COUNT_001:
+      value: 2
+      unit: bars
+      category: engineering
+      formula: "max(min_count, floor((distribution_span_mm - 2 * clear_cover_mm) / spacing_mm + 1e-6) + 1)"
+      applicability: "Footing bottom/top bar count assuming spacing starts at clear cover"
+      source: "Legacy request_pipeline.py (_make_bar) — requires engineer review"
+      configurable: true
+      approval_status: legacy_unapproved
+      min_value: 2
+      max_value: 100
+      description: "Minimum bar count and floor-based spacing formula preserved from legacy implementation."
+
+    FOOTING_CLEAR_SPAN_001:
+      value: 100.0
+      unit: mm
+      category: engineering
+      formula: "max(min_clear_span_mm, span_mm - 2 * clear_cover_mm)"
+      applicability: "U-bar straight horizontal/longitudinal clear span inside footing"
+      source: "Legacy request_pipeline.py (_make_bar) — requires engineer review"
+      configurable: true
+      approval_status: legacy_unapproved
+      min_value: 50.0
+      max_value: 2000.0
+      description: "Clear span equals overall footing span minus cover on both ends, clamped at legacy 100 mm floor."
+
+    FOOTING_UBAR_LEG_001:
+      value: 100.0
+      unit: mm
+      category: engineering
+      formula: "max(min_leg_mm, thickness_mm - 2 * clear_cover_mm - layer_offset_mm)"
+      applicability: "U-bar vertical leg height inside footing thickness"
+      source: "Legacy request_pipeline.py (_make_bar) — requires engineer review"
+      configurable: true
+      approval_status: legacy_unapproved
+      min_value: 50.0
+      max_value: 2000.0
+      description: "Vertical U-bar leg equals footing thickness minus top/bottom cover and layer offset, clamped at legacy 100 mm floor."
+
+    FOOTING_CUT_LENGTH_001:
+      value: null
+      unit: mm
+      category: engineering
+      formula: "clear_span_mm + 2 * leg_mm"
+      applicability: "Preliminary U-bar cut length without bend deduction / mandrel allowance"
+      source: "Legacy request_pipeline.py (_make_bar) — requires engineer review against project BBS"
+      configurable: false
+      approval_status: legacy_unapproved
+      description: "Simplified centerline/outer sum without bend deductions or hook anchorage verification."
+
+    FOOTING_SECONDARY_OFFSET_FACTOR_001:
+      value: 1.25
+      unit: ratio
+      category: engineering
+      formula: "factor * bar_diameter_mm"
+      applicability: "Secondary perpendicular mat leg reduction relative to primary mat"
+      source: "Legacy request_pipeline.py (build_spec) — reference 250 mm -> 235 mm for T12; requires engineer review"
+      configurable: true
+      approval_status: legacy_unapproved
+      min_value: 1.0
+      max_value: 2.0
+      description: "Legacy 1.25 x dia_mm offset for secondary reinforcement layer."
+
+    REBAR_UNIT_MASS_001:
+      value: 162.2
+      unit: "mm^2*m/kg"
+      category: engineering
+      formula: "dia_mm * dia_mm / divisor"
+      applicability: "Nominal steel unit mass estimation (approx. 0.888 kg/m for T12)"
+      source: "Legacy request_pipeline.py (_make_bar) — approximate BS 8666 unit mass factor; requires engineer review"
+      configurable: true
+      approval_status: legacy_unapproved
+      min_value: 155.0
+      max_value: 170.0
+      description: "Nominal linear mass divisor (d^2 / 162.2 kg/m)."
+
+    BBS_MATCH_TOLERANCE_RATIO_001:
+      value: 0.02
+      unit: ratio
+      category: engineering
+      formula: "max(abs_tol_mm, ratio * calculated_cut_length_mm)"
+      applicability: "Matching calculated cut lengths against PDF BBS mark rows"
+      source: "Legacy request_pipeline.py (build_spec) — requires engineer review"
+      configurable: true
+      approval_status: legacy_unapproved
+      min_value: 0.0
+      max_value: 0.1
+      description: "Relative tolerance (2%) when associating PDF BBS bar marks with calculated bars."
+
+    BBS_MATCH_TOLERANCE_ABS_001:
+      value: 5.0
+      unit: mm
+      category: engineering
+      formula: null
+      applicability: "Minimum absolute tolerance when matching PDF BBS bar mark cut lengths"
+      source: "Legacy request_pipeline.py (build_spec) — requires engineer review"
+      configurable: true
+      approval_status: legacy_unapproved
+      min_value: 0.0
+      max_value: 50.0
+      description: "Minimum absolute cut-length match tolerance (5 mm)."
+
+    # -------------------- Visual drafting conventions (not structural design) --------------------
+    DRAFTING_PLAN_BOTTOM_LONG_POS_001:
+      value: 0.22
+      unit: ratio
+      category: drafting
+      formula: "ratio * footing_width_drawn"
+      applicability: "Schematic plan placement of representative B1 bar"
+      source: "Legacy update_existing_reinforcement.py"
+      configurable: true
+      approval_status: drafting_convention
+      min_value: 0.05
+      max_value: 0.95
+      description: "Visual placement of schematic bottom-long bar along plan X width."
+
+    DRAFTING_PLAN_BOTTOM_SHORT_POS_001:
+      value: 0.24
+      unit: ratio
+      category: drafting
+      formula: "ratio * footing_length_drawn"
+      applicability: "Schematic plan placement of representative B2 bar"
+      source: "Legacy update_existing_reinforcement.py"
+      configurable: true
+      approval_status: drafting_convention
+      min_value: 0.05
+      max_value: 0.95
+      description: "Visual placement of schematic bottom-short bar along plan Y length."
+
+    DRAFTING_PLAN_TOP_LONG_POS_001:
+      value: 0.78
+      unit: ratio
+      category: drafting
+      formula: "ratio * footing_width_drawn"
+      applicability: "Schematic plan placement of representative T1 bar"
+      source: "Legacy update_existing_reinforcement.py"
+      configurable: true
+      approval_status: drafting_convention
+      min_value: 0.05
+      max_value: 0.95
+      description: "Visual placement of schematic top-long bar along plan X width."
+
+    DRAFTING_PLAN_TOP_SHORT_POS_001:
+      value: 0.76
+      unit: ratio
+      category: drafting
+      formula: "ratio * footing_length_drawn"
+      applicability: "Schematic plan placement of representative T2 bar"
+      source: "Legacy update_existing_reinforcement.py"
+      configurable: true
+      approval_status: drafting_convention
+      min_value: 0.05
+      max_value: 0.95
+      description: "Visual placement of schematic top-short bar along plan Y length."
+
+    DRAFTING_HOOK_DISPLAY_MIN_001:
+      value: 80.0
+      unit: mm
+      category: drafting
+      formula: "max(min_mm, 0.10 * dim_span)"
+      applicability: "Visual schematic hook tick length on plan view"
+      source: "Legacy update_existing_reinforcement.py"
+      configurable: true
+      approval_status: drafting_convention
+      min_value: 10.0
+      max_value: 500.0
+      description: "Display-only hook tick length for representative plan bar."
+
+    DRAFTING_SECTION_COL_STUB_RATIO_001:
+      value: 0.65
+      unit: ratio
+      category: drafting
+      formula: "max(2.5 * h, min(column_length_drawn * ratio, 8.0 * h))"
+      applicability: "Visual column stub height in footing section view"
+      source: "Legacy update_existing_reinforcement.py"
+      configurable: true
+      approval_status: drafting_convention
+      min_value: 0.2
+      max_value: 2.0
+      description: "Display-only column stub height in section."
+
+    DRAFTING_PLAN_DOT_RADIUS_MIN_001:
+      value: 12.0
+      unit: mm
+      category: drafting
+      formula: "max(min_mm * scale, 0.011 * footing_width_drawn)"
+      applicability: "Visual rebar intersection dot radius in plan view"
+      source: "Legacy update_existing_reinforcement.py"
+      configurable: true
+      approval_status: drafting_convention
+      min_value: 2.0
+      max_value: 100.0
+      description: "Display-only rebar dot radius for schematic plan rendering."
+
+    DRAFTING_DETAIL_SCALE_LABEL_001:
+      value: 25
+      unit: ratio
+      category: drafting
+      formula: "'SCALE 1:' + str(int(value))"
+      applicability: "Displayed detail scale label"
+      source: "Legacy update_existing_reinforcement.py"
+      configurable: true
+      approval_status: drafting_convention
+      min_value: 1
+      max_value: 500
+      description: "Default scale annotation label printed beneath plan and section titles."

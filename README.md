@@ -32,15 +32,26 @@ Update **existing** AutoCAD `.dwg` or `.dxf` drawings **in place** by saving sta
 └── .opencode/
     ├── commands/
     │   └── detail-reinforcement.md         # Slash command template for OpenCode
+    ├── engineering/
+    │   ├── default_rules.yaml              # Versioned engineering & drafting rule set (requires review)
+    │   ├── models.py                       # Provenance, Approval, OutputMode, TraceableValue dataclasses
+    │   ├── rules.py                        # Strict YAML rule loader & unit/range validator
+    │   ├── rule_registry.py                # Versioned rule-set registry & lookup
+    │   ├── footing_rules.py                # Footing drafting conventions & secondary offset bindings
+    │   ├── reinforcement_calculations.py   # Deterministic, traceable bar calculations
+    │   └── validation.py                   # Engineering validation & DETAILED mode approval gate
     └── tools/
-        ├── request_pipeline.py             # End-to-end pipeline (PDF + drawing + prompt → in-place update)
+        ├── request_pipeline.py             # End-to-end hardened pipeline
+        ├── dxf_repair_service.py           # Non-destructive DXF repair & preservation audit
+        ├── geometry_matching_service.py    # Scored, rotation-aware, ambiguity-checked geometry matcher
         ├── resolve_request.py              # Parses a raw message into PDF path, drawing path, and prompt
         ├── extract_inputs.py               # Extracts text and foundation schedule specs from PDFs
         ├── detail_readiness.py             # Pre-build readiness checks + junior-engineer manual drawing brief
         ├── layer_config.py                 # Loads and enforces layer mappings and workflow settings from config.md
         ├── convert_dwg.py                  # DWG ↔ DXF conversion via ODA File Converter + Xvfb
-        ├── repair_structural_dxf.py        # Structural DXF cleanup/repair helper
+        ├── repair_structural_dxf.py        # Backward-compatible CLI wrapper for dxf_repair_service
         └── update_existing_reinforcement.py # Builds and saves the template-only detail block definition
+tests/                                      # Unit & integration tests (unittest/pytest compatible)
 ```
 
 Runtime artifacts (`.tmp/backups/`, `.tmp/conversion/`, `.tmp/requests/`) are created automatically under `.tmp/` and excluded via `.gitignore`.
@@ -225,6 +236,45 @@ After each run, inspect the JSON summary (also saved under `.tmp/requests/<run-d
 - In template mode: `template_only`: `true`; `template_present_after_reload`: `true`; `template_entity_count`: greater than 0; `added_handles`: `[]` and `removed_handles`: `[]` (no modelspace entity created, moved, or removed); `audit_errors`: `0`; `original_backup` points to the untouched pre-edit copy under `.tmp/backups/`
 - `layers_used` and `block_entity_layers_verified`: contain only mapped standard layers from `config.md`
 - `detail_options`, `column_source`, `level_info`, `layer_warnings`, and `assumptions`: reviewed for any flagged defaults or ambiguities
+
+## Hardened Architecture & Safety Controls
+
+### Non-destructive DXF repair (`dxf_repair_service.py`)
+
+- Preserves the original file's SHA-256 and copies it untouched to `<work-dir>/input/original.<ext>`.
+- Loads via `ezdxf.readfile()` → `ezdxf.recover.readfile()` → controlled fallback reconstruction on a separate working copy under `<work-dir>/working/`.
+- Compares DXF version, `$INSUNITS`, layer properties (on/frozen/locked/color/linetype), blocks, modelspace types/handles, paperspace layouts, dimensions, text/styles, dimstyles, linetypes, appids, XDATA, and proxy/unsupported entities.
+- Repair statuses: `VALID`, `RECOVERABLE`, `REPAIRED`, `PARTIALLY_RECOVERED`, `INVALID`, `RECOVERY_FAILED`.
+- Writes separate deliverables under `<work-dir>/output/<stem>_<member>_detail.<ext>` by default. Overwriting the source requires explicit `--allow-overwrite-source` and is blocked whenever repair was performed.
+
+### Scored, ambiguity-aware geometry matching (`geometry_matching_service.py`)
+
+- Supports `LWPOLYLINE`, `POLYLINE`, 4-`LINE` loops (including rotated geometry), `INSERT` block references, and nested blocks (via `ezdxf` `virtual_entities()`).
+- Computes independent factor scores (`label`, `layer`, `geometry`, `dimension`, `proximity`, `shape`, `transform`) with configurable thresholds:
+  - `--min-match-confidence` (default `0.65`)
+  - `--min-ambiguity-gap` (default `0.08`)
+  - `--dim-tolerance` (default `0.05` / 5%)
+- Statuses: `MATCHED`, `AMBIGUOUS`, `NO_MATCH`, `DIMENSION_MISMATCH`, `INVALID_GEOMETRY`. Matching stops template creation when ambiguous or mismatched.
+
+### Centralized engineering rules (`.opencode/engineering/`)
+
+- All formulas, tolerances, and drafting conventions live in `.opencode/engineering/default_rules.yaml` (`footing_reinforcement_default` v`1.0.0`, `status: requires_engineer_approval`).
+- Every calculated value produces a traceable record (`rule_id`, `rule_version`, `formula`, `inputs`, `calculation_status`, `provenance`, `requires_review`).
+- Output modes (`--output-mode`): `PRELIMINARY` (default), `SCHEMATIC`, `DETAILED`. `DETAILED` mode blocks on any missing input or unapproved rule.
+- Pass `--rules /path/to/custom_rules.yaml` and `--rule-version X.Y.Z` to use a reviewed rule set.
+
+### Running Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+### Limitations & Engineer Review Requirement
+
+- Software validation (audit errors, SHA-256 checks, geometry confidence scores, rule schema checks) is **not** structural engineering approval.
+- All outputs remain marked `requires_engineer_review: true` until reviewed and signed off by a qualified structural engineer.
+- Last-resort raw reconstruction cannot guarantee lossless restoration of handles, paperspace viewports, XDATA, or proprietary proxy entities and is always flagged `PARTIALLY_RECOVERED`.
+- `pytest` and `ruff` are not bundled in the base environment; tests use stdlib `unittest` (and remain `pytest`-discoverable).
 
 ## Git Hygiene
 

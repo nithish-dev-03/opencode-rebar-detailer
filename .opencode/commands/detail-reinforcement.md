@@ -41,9 +41,12 @@ Workflow:
    Or with parsed arguments:
    `python3 .opencode/tools/request_pipeline.py --pdf "<pdf>" --drawing "<dxf-or-dwg>" --prompt "<prompt>"`
 2. Inspect the JSON summary:
-   - Common: `ok`, `status`, `mode`, `build_template`, `ready_to_draw_manually`,
+   - Common: `ok`, `status`, `mode`, `build_template`, `original_sha256`, `original_modified`,
+     `repair_status`, `preservation_status`, `geometry_match_status`, `geometry_confidence`,
+     `selected_geometry_handle`, `dimension_validation`, `rule_set_id`, `rule_set_version`,
+     `output_mode`, `requires_engineer_review`, `ready_to_draw_manually`,
      `ready_to_build_template`, `missing_data` (each with reason/how_to_supply/severity),
-     `missing_required_for_template`, `assumptions`, `work_dir`.
+     `missing_required_for_template`, `assumptions`, `work_dir`, `output_path`.
    - Manual mode (`mode = manual_brief`): `drawing_modified = false`,
      `manual_brief_path` / `manual_brief` contain the full step-by-step brief. Present it
      clearly to the user, starting with missing/unconfirmed items.

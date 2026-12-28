@@ -23,6 +23,11 @@ or pasted into modelspace.
   (first row is the default for `UNSCHEDULEDREBARS`; linetype fallback is `Continuous` with a warning).
 - If `config.md` is missing or invalid, stop — do not draw or update anything.
 
+## Safety Architecture (mandatory)
+- **Non-destructive DXF repair:** Never overwrite the original DXF/DWG during repair or by default in template mode. `.opencode/tools/dxf_repair_service.py` preserves `original_sha256`, writes working copies under `<work-dir>/input/`, `<work-dir>/working/`, and emits `<work-dir>/reports/repair_report.json`. Overwriting the source requires explicit `--allow-overwrite-source` AND must never happen after repair.
+- **Geometry matching:** `.opencode/tools/geometry_matching_service.py` handles candidate discovery (including rotated polylines, `POLYLINE`, 4-`LINE` loops, `INSERT`/nested blocks), oriented dimension validation, confidence scoring, and ambiguity detection. Stop generation on `AMBIGUOUS`, `DIMENSION_MISMATCH`, `INVALID_GEOMETRY`, or `NO_MATCH`.
+- **Engineering rule management:** All engineering formulas and drafting conventions live in `.opencode/engineering/` (`default_rules.yaml`, `models.py`, `rules.py`, `rule_registry.py`, `footing_rules.py`, `reinforcement_calculations.py`, `validation.py`). Never hide constants or fallback defaults in CAD rendering functions. Outputs remain `PRELIMINARY` / `requires_engineer_review: true` unless signed off by a qualified structural engineer; `DETAILED` mode blocks on unapproved rules or missing inputs.
+
 ## Workflow
 - The `build_template` flag under **Workflow settings** in `config.md` controls the mode:
   - `false` (default): run the pre-build readiness check and generate a detailed manual

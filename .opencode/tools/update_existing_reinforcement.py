@@ -24,9 +24,24 @@ from ezdxf.enums import TextEntityAlignment
 
 HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parent.parent
+OPENCODE_ROOT = HERE.parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+if str(OPENCODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(OPENCODE_ROOT))
 
+from dxf_repair_service import compute_sha256  # noqa: E402
+from engineering import (  # noqa: E402
+    OutputMode,
+    get_drafting_conventions,
+    resolve_rule_set,
+)
+from geometry_matching_service import (  # noqa: E402
+    MatchStatus,
+    MatchingConfig,
+    match_column_geometry,
+    match_footing_geometry,
+)
 from layer_config import LayerResolver, load_layer_config  # noqa: E402
 
 
@@ -244,76 +259,42 @@ def _label_priority(layer):
     return bool(re.search(r"FNDN|FND|FOUND|FOOT|FTG|COL|STR", layer or "", re.I))
 
 
-def find_member_geometry(msp, member, dims=None):
-    """Find the plan label and nearby closed footprint (polyline or 4-line loop).
+def find_member_geometry(msp, member, dims=None, matching_config=None):
+    """Find the plan label and footprint via geometry_matching_service.
 
-    dims = (width_mm, length_mm) from the PDF schedule; used to prefer footprints
-    whose aspect ratio matches the schedule (drawing units may differ in scale).
+    Preserves the legacy return dict shape while also attaching ``match_result``
+    and refusing to silently select ambiguous or mismatched footprints.
     """
-    member = norm_id(member)
-    labels = []
-    for e in msp.query("TEXT MTEXT"):
-        txt = clean_entity_text(e)
-        if not token_present(txt, member):
-            continue
-        x, y = float(e.dxf.insert.x), float(e.dxf.insert.y)
-        h = float(e.dxf.height if e.dxftype() == "TEXT" else e.dxf.char_height)
-        layer = str(e.dxf.layer)
-        exact = re.fullmatch(re.escape(member), txt, re.I) is not None
-        labels.append({"text": txt, "x": x, "y": y, "height": h, "layer": layer,
-                       "exact": exact, "hint": _label_priority(layer)})
-    if not labels:
-        raise RuntimeError(f"No visible label for member '{member}' was found in model space.")
-
-    # Prefer labels on structural layers / exact labels, keep all as fallback
-    labels.sort(key=lambda l: (not l["hint"], not l["exact"]))
-    lines, polys = _collect_geometry_index(msp)
-    dmax = max(dims) if dims else 1500.0
-    radius = max(4000.0, 4.0 * dmax)
-
-    best = None
-    for lab in labels:
-        candidates = _candidate_rects_near(lab["x"], lab["y"], radius, lines, polys, dims)
-        for cand in candidates:
-            rect = cand["rect"]
-            w, h = rect[2] - rect[0], rect[3] - rect[1]
-            if w <= 1e-6 or h <= 1e-6:
-                continue
-            contains = _rect_contains(rect, lab["x"], lab["y"], pad=0.05 * max(w, h))
-            if not contains:
-                continue
-            score = 0.0
-            if lab["hint"]:
-                score += 5e5
-            if cand["layer"] and _label_priority(cand["layer"]):
-                score += 5e5
-            if lab["exact"]:
-                score += 2e5
-            if dims and dims[0] > 0 and dims[1] > 0:
-                ratio_target = dims[0] / dims[1]
-                for rw, rh in ((w, h), (h, w)):
-                    ratio_err = abs((rw / rh) - ratio_target) / max(ratio_target, 1e-9)
-                    if ratio_err <= 0.04:
-                        score += 4e5
-                        break
-            # prefer smaller footprints / closer labels as a gentle tie-breaker
-            cx, cy = (rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0
-            dist = math.hypot(cx - lab["x"], cy - lab["y"])
-            score -= dist / max(w, h) * 100.0
-            score -= math.log(max(1.0, max(w, h))) * 10.0
-            if best is None or score > best["score"]:
-                best = {
-                    "text": lab["text"], "label_layer": lab["layer"],
-                    "x": lab["x"], "y": lab["y"], "label_height": lab["height"],
-                    "rect": list(rect), "layer": cand["layer"], "rect_source": cand["source"],
-                    "score": round(score, 2),
-                }
-    if best is None:
+    result = match_footing_geometry(
+        msp,
+        member,
+        expected_dims_mm=dims,
+        config=matching_config or MatchingConfig(),
+    )
+    if result.status != MatchStatus.MATCHED.value:
+        detail = "; ".join(result.warnings) if result.warnings else result.status
         raise RuntimeError(
-            f"Found label(s) for '{member}' but no closed footing outline (polyline or 4-line loop) "
-            "near the label. Cannot place the detail next to the footing safely."
+            f"Geometry matching for '{result.member_id}' returned status {result.status}: {detail}"
         )
-    return best
+    ins = result.label_insert or [0.0, 0.0]
+    return {
+        "text": result.label_text,
+        "label_layer": result.label_layer,
+        "x": float(ins[0]),
+        "y": float(ins[1]),
+        "label_height": float(result.label_height or 0.0),
+        "rect": list(result.rect or []),
+        "corners": list(result.corners or []),
+        "rotation_degrees": result.rotation_degrees,
+        "layer": result.layer,
+        "rect_source": result.geometry_type,
+        "entity_handle": result.selected_entity_handle,
+        "confidence": result.confidence,
+        "score": round(result.confidence, 4),
+        "dimension_validation": result.dimension_validation,
+        "scale_estimate": result.scale_estimate,
+        "match_result": result.to_dict(),
+    }
 
 
 # --------------------------------------------------------------------------
@@ -401,51 +382,21 @@ def _text_width_est(text, h):
     return len(str(text)) * h * 0.68
 
 
-def find_column_rect(msp, footing_rect):
-    """Find the column outline/hatch rectangle inside the footing footprint, if drawn."""
-    fx0, fy0, fx1, fy1 = footing_rect
-    pad = 0.02 * max(fx1 - fx0, fy1 - fy0)
-    lines = []
-    poly_rects = []
-    for e in msp:
-        layer = str(e.dxf.get("layer", ""))
-        if not re.search(r"COL", layer, re.I):
-            continue
-        t = e.dxftype()
-        try:
-            if t == "LINE":
-                x1, y1, x2, y2 = float(e.dxf.start.x), float(e.dxf.start.y), float(e.dxf.end.x), float(e.dxf.end.y)
-                if (fx0 - pad <= x1 <= fx1 + pad and fx0 - pad <= x2 <= fx1 + pad
-                        and fy0 - pad <= y1 <= fy1 + pad and fy0 - pad <= y2 <= fy1 + pad):
-                    lines.append((x1, y1, x2, y2, layer))
-            elif t == "LWPOLYLINE":
-                pts = [(float(pt[0]), float(pt[1])) for pt in e.get_points("xy")]
-                if len(pts) == 4 and e.closed:
-                    if all(fx0 - pad <= x <= fx1 + pad and fy0 - pad <= y <= fy1 + pad for x, y in pts):
-                        rect = _axis_rect_from_points(pts)
-                        if rect:
-                            poly_rects.append(rect)
-        except Exception:
-            continue
-    rects = list(poly_rects)
-    tol = max(1e-3, 0.001 * max(fx1 - fx0, fy1 - fy0))
-    if lines:
-        rects.extend(_rects_from_lines(lines, tol))
-    area_footing = max(1.0, (fx1 - fx0) * (fy1 - fy0))
-    good = []
-    for r in rects:
-        w, h = r[2] - r[0], r[3] - r[1]
-        if w <= 1.0 or h <= 1.0:
-            continue
-        if r[0] < fx0 - pad or r[2] > fx1 + pad or r[1] < fy0 - pad or r[3] > fy1 + pad:
-            continue
-        area = w * h
-        if 0.005 * area_footing <= area <= 0.45 * area_footing:
-            good.append((area, r))
-    if not good:
+def find_column_rect(msp, footing_rect, footing_corners=None, matching_config=None):
+    """Find the column outline inside the footing footprint via geometry_matching_service."""
+    col_res = match_column_geometry(
+        msp,
+        footing_rect,
+        footing_corners=footing_corners,
+        config=matching_config or MatchingConfig(),
+    )
+    if col_res.status == MatchStatus.AMBIGUOUS.value:
+        raise RuntimeError(
+            "Multiple distinct column outlines found inside footing footprint; user clarification required."
+        )
+    if col_res.status != MatchStatus.MATCHED.value or not col_res.rect:
         return None
-    good.sort(key=lambda x: x[0], reverse=True)
-    return list(good[0][1])
+    return list(col_res.rect)
 
 
 def find_level_info(msp, member, spec):
@@ -525,8 +476,8 @@ def _draw_dot(block, layer, center, radius):
         block.add_circle(center, radius, dxfattribs={"layer": layer})
 
 
-def _draw_plan_bar(block, layer, orient, pos, cover, span, cross, dim_span, dot_r):
-    hook = max(80.0, 0.10 * dim_span)
+def _draw_plan_bar(block, layer, orient, pos, cover, span, cross, dim_span, dot_r, hook_min_mm=80.0):
+    hook = max(float(hook_min_mm), 0.10 * dim_span)
     pts = []
     if orient == "v":
         a, b = (pos, cover), (pos, cross - cover)
@@ -774,10 +725,24 @@ def build_detail_block(doc, block_name, member, spec, resolver, scale, base_h,
     except Exception:
         pass
 
+    # Drafting conventions loaded from the versioned engineering rule set (not hardcoded inline).
+    conv_dict = spec.get("drafting_conventions")
+    if conv_dict is None:
+        conv_dict = get_drafting_conventions(resolve_rule_set()).to_dict()
+    pos_b_long = float(conv_dict["plan_bottom_long_pos_ratio"])
+    pos_b_short = float(conv_dict["plan_bottom_short_pos_ratio"])
+    pos_t_long = float(conv_dict["plan_top_long_pos_ratio"])
+    pos_t_short = float(conv_dict["plan_top_short_pos_ratio"])
+    hook_min_mm = float(conv_dict["hook_display_min_mm"])
+    stub_ratio = float(conv_dict["section_col_stub_ratio"])
+    dot_min_mm = float(conv_dict["plan_dot_radius_min_mm"])
+    scale_denom = int(conv_dict["detail_scale_denom"])
+    scale_label = f"SCALE 1:{scale_denom}"
+
     # Representative plan bars (schematic, as on the target sheet), not a full grid.
-    rep_x = 0.22 * W
-    rep_y = 0.24 * L
-    dot_r = max(12.0 * scale, 0.011 * W)
+    rep_x = pos_b_long * W
+    rep_y = pos_b_short * L
+    dot_r = max(dot_min_mm * scale, 0.011 * W)
     bottom_long = spec.get("bottom_long")
     bottom_short = spec.get("bottom_short")
     top_long = spec.get("top_long")
@@ -785,15 +750,15 @@ def build_detail_block(doc, block_name, member, spec, resolver, scale, base_h,
     if not (bottom_long or bottom_short):
         raise RuntimeError("Bottom reinforcement is missing; confirm the schedule before drawing the detail template.")
     if bottom_long:
-        _draw_plan_bar(block, l_bar, "v", rep_x, cover, L, W, L, dot_r)
+        _draw_plan_bar(block, l_bar, "v", rep_x, cover, L, W, L, dot_r, hook_min_mm=hook_min_mm)
     if bottom_short:
-        _draw_plan_bar(block, l_bar, "h", rep_y, cover, W, L, W, dot_r)
+        _draw_plan_bar(block, l_bar, "h", rep_y, cover, W, L, W, dot_r, hook_min_mm=hook_min_mm)
     if bottom_long and bottom_short:
         _draw_dot(block, l_bar, (rep_x, rep_y), dot_r * 1.15)
     if top_long:
-        _draw_plan_bar(block, l_bar, "v", 0.78 * W, cover, L, W, L, dot_r)
+        _draw_plan_bar(block, l_bar, "v", pos_t_long * W, cover, L, W, L, dot_r, hook_min_mm=hook_min_mm)
     if top_short:
-        _draw_plan_bar(block, l_bar, "h", 0.76 * L, cover, W, L, W, dot_r)
+        _draw_plan_bar(block, l_bar, "h", pos_t_short * L, cover, W, L, W, dot_r, hook_min_mm=hook_min_mm)
 
     # Plan dimensions -> DIM layer
     _add_linear_dim(block, doc, l_dim, (W / 2.0, 0), (W / 2.0, L), (-4.3 * h, L / 2.0), 90,
@@ -870,7 +835,7 @@ def build_detail_block(doc, block_name, member, spec, resolver, scale, base_h,
     add_text(block, l_title, f"%%UFOOTING-{member}", W / 2.0, y_title, title_h,
              align=TextEntityAlignment.MIDDLE_CENTER, style=title_style)
     y_scale = y_title - 2.0 * h
-    add_text(block, l_scale, "SCALE 1:25", W / 2.0, y_scale, h,
+    add_text(block, l_scale, scale_label, W / 2.0, y_scale, h,
              align=TextEntityAlignment.MIDDLE_CENTER, style=title_style)
 
     # ---------------- SECTION (below plan) ----------------
@@ -882,8 +847,9 @@ def build_detail_block(doc, block_name, member, spec, resolver, scale, base_h,
         cw = cx1 - cx0
         col_sx0 = max(cover, min(W - cover - cw, cx0))
         col_sx1 = col_sx0 + cw
-        col_h = (cy1 - cy0) * scale
-        ch = max(2.5 * h, min(col_h * 0.65, 8.0 * h))
+        # Note: col_rel is already scaled by `scale` (fixes prior double-scaling bug).
+        col_h = (cy1 - cy0)
+        ch = max(2.5 * h, min(col_h * stub_ratio, 8.0 * h))
         block.add_lwpolyline([(col_sx0, sy_top), (col_sx0, sy_top + ch), (col_sx1, sy_top + ch),
                               (col_sx1, sy_top)], dxfattribs={"layer": l_conc})
         # Column width dimension above the column
@@ -909,7 +875,12 @@ def build_detail_block(doc, block_name, member, spec, resolver, scale, base_h,
                                   (W - cover, leg_top)], dxfattribs={"layer": l_bar})
         dots_bar = bottom_short if bottom_long else None
         if dots_bar:
-            n = max(2, int(dots_bar.get("count", 10)))
+            if dots_bar.get("count") is None:
+                raise RuntimeError(
+                    f"Bar {dots_bar.get('tag') or dots_bar.get('mark')} is missing calculated count; "
+                    "cannot draw transverse bar dots without validated engineering data."
+                )
+            n = max(2, int(dots_bar["count"]))
             xs = [cover + r_bar + i * (W - 2 * (cover + r_bar)) / max(1, n - 1) for i in range(n)]
             y_dot = y_b + max(10.0 * scale, 1.2 * r_bar)
             for x in xs:
@@ -978,7 +949,7 @@ def build_detail_block(doc, block_name, member, spec, resolver, scale, base_h,
         sec_title_y = sy_bottom - 8.5 * h
         add_text(block, l_title, f"%%USECTION-{member}", W / 2.0, sec_title_y, title_h,
                  align=TextEntityAlignment.MIDDLE_CENTER, style=title_style)
-        add_text(block, l_scale, "SCALE 1:25", W / 2.0, sec_title_y - 2.0 * h, h,
+        add_text(block, l_scale, scale_label, W / 2.0, sec_title_y - 2.0 * h, h,
                  align=TextEntityAlignment.MIDDLE_CENTER, style=title_style)
         extra_y = sec_title_y - 5.0 * h
     else:
@@ -1021,13 +992,23 @@ def _snapshot_handles(msp):
     return {e.dxf.handle for e in msp if e.dxf.handle}
 
 
-def update_drawing(drawing_path, member, spec, report_path=None, config_path=None):
+def update_drawing(
+    drawing_path,
+    member,
+    spec,
+    report_path=None,
+    config_path=None,
+    output_path=None,
+    matching_config=None,
+):
     drawing_path = Path(drawing_path).resolve()
+    target_path = Path(output_path).resolve() if output_path else drawing_path
     member = norm_id(member)
 
     # Read the layer standard FIRST: nothing is drawn or updated unless config.md loads.
     layer_config, config_file = load_layer_config(config_path)
 
+    source_sha256_before = compute_sha256(drawing_path)
     backup_dir = PROJECT_ROOT / ".tmp" / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
     backup = backup_dir / f"{drawing_path.stem}-{datetime.now().strftime('%Y%m%d-%H%M%S')}{drawing_path.suffix}"
@@ -1038,7 +1019,7 @@ def update_drawing(drawing_path, member, spec, report_path=None, config_path=Non
     msp = doc.modelspace()
     geo = spec.get("geometry", {})
     dims = (float(geo["width_mm"]), float(geo["length_mm"])) if geo.get("width_mm") and geo.get("length_mm") else None
-    found = find_member_geometry(msp, member, dims)
+    found = find_member_geometry(msp, member, dims, matching_config=matching_config)
     rect = found["rect"]
     scale_w = (rect[2] - rect[0]) / float(geo["width_mm"])
     scale_h = (rect[3] - rect[1]) / float(geo["length_mm"])
@@ -1047,7 +1028,9 @@ def update_drawing(drawing_path, member, spec, report_path=None, config_path=Non
     block_name = f"REBAR_DETAIL_{member}"
     base_h = max(1e-6, found["label_height"] * 0.5)
     # Column geometry from the existing footing plan (S-COLS), relative to the footing footprint
-    col_model = find_column_rect(msp, rect)
+    col_model = find_column_rect(
+        msp, rect, footing_corners=found.get("corners"), matching_config=matching_config
+    )
     col_rel = None
     if col_model:
         col_rel = [
@@ -1069,25 +1052,39 @@ def update_drawing(drawing_path, member, spec, report_path=None, config_path=Non
     # Remove only unused layers left by the old ad-hoc naming scheme.
     removed_layers = resolver.cleanup_legacy_layers()
 
-    doc.saveas(str(drawing_path))
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    doc.saveas(str(target_path))
 
     # Validate saved file by re-opening and auditing
-    check_doc = ezdxf.readfile(str(drawing_path))
+    check_doc = ezdxf.readfile(str(target_path))
     check_msp = check_doc.modelspace()
     auditor = check_doc.audit()
     checked_block = check_doc.blocks.get(block_name) if block_name in check_doc.blocks else None
     template_entity_count = len(checked_block) if checked_block is not None else 0
     audit_errors = len(auditor.errors)
+    source_sha256_after = compute_sha256(drawing_path)
 
+    output_mode = spec.get("output_mode") or OutputMode.PRELIMINARY.value
     report = {
         "drawing": str(drawing_path),
+        "output_path": str(target_path),
+        "source_modified": (source_sha256_after != source_sha256_before),
+        "source_sha256": source_sha256_before,
+        "output_sha256": compute_sha256(target_path),
         "member": member,
+        "output_mode": output_mode,
+        "requires_engineer_review": bool(spec.get("requires_engineer_review", True)),
         "found_label": found["text"],
         "label_layer": found["label_layer"],
         "label_height": round(found["label_height"], 3),
         "footing_rect": [round(v, 2) for v in rect],
         "footing_layer": found["layer"],
         "footing_source": found["rect_source"],
+        "selected_geometry_handle": found.get("entity_handle"),
+        "geometry_confidence": found.get("confidence"),
+        "geometry_rotation_degrees": found.get("rotation_degrees", 0.0),
+        "dimension_validation": found.get("dimension_validation"),
+        "geometry_match": found.get("match_result"),
         "drawing_scale": round(scale, 6),
         "block": block_name,
         "template_only": True,
@@ -1105,7 +1102,7 @@ def update_drawing(drawing_path, member, spec, report_path=None, config_path=Non
         "modelspace_entities_after": len(check_msp),
         "audit_errors": audit_errors,
         "backup": str(backup),
-        "output_bytes": drawing_path.stat().st_size,
+        "output_bytes": target_path.stat().st_size,
         "layer_config": str(config_file),
         "layer_mapping": dict(sorted(resolver.used.items())),
         "layers_used": sorted(set(resolver.used.values())),
@@ -1125,11 +1122,15 @@ def main():
     ap.add_argument("drawing")
     ap.add_argument("--member", required=True)
     ap.add_argument("--spec", required=True)
+    ap.add_argument("--output", default=None, help="Optional separate output DXF path")
     ap.add_argument("--report", default=None)
     ap.add_argument("--config", default=None, help="Path to layer config.md (default: project config.md)")
     args = ap.parse_args()
     spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
-    print(json.dumps(update_drawing(args.drawing, norm_id(args.member), spec, args.report, args.config), indent=2))
+    print(json.dumps(
+        update_drawing(args.drawing, norm_id(args.member), spec, args.report, args.config, output_path=args.output),
+        indent=2,
+    ))
 
 
 if __name__ == "__main__":
