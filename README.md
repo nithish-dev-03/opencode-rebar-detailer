@@ -4,6 +4,40 @@ Update **existing** AutoCAD `.dwg` or `.dxf` drawings **in place** by saving sta
 
 > **Engineering Notice:** Generated details are intended to assist CAD drafting and must be reviewed and approved by a qualified structural engineer before construction. Ambiguous or missing schedule data (such as cover or hook assumptions) is explicitly flagged in the JSON report instead of fabricated.
 
+## Proposed Architecture
+
+```text
+                        ┌──────────────────────────────┐
+                        │             USER             │
+                        │ DWG/DXF · PDF/Excel · Prompts│
+                        └──────────────┬───────────────┘
+                                       │
+                                       ▼
+         ┌───────────────────────────────────────────────────────────┐
+         │                     MAIN ORCHESTRATOR                     │
+         │                      [Primary agent]                      │
+         │      Plans · Delegates · Coordinates · Handles approvals  │
+         └──────────────┬────────────────────────┬───────────────────┘
+                        │                        │
+        ┌───────────────┴───────┐        ┌───────┴───────┐        ┌───────────────┴───────┐
+        │       Document        │        │      CAD      │        │     Verification      │
+        │     PDF / Excel       │        │   DWG / DXF   │        │     Output checks     │
+        └───────────────┬───────┘        └───────┬───────┘        └───────────────┬───────┘
+                        │                        │                        │
+                        └────────────────────────┼────────────────────────┘
+                                                 ▼
+         ┌───────────────────────────────────────────────────────────┐
+         │                  SHARED PYTHON TOOL LAYER                 │
+         │    Inspection · Extraction · Conversion · Gen · Validation│
+         └──────────────────────────────┬────────────────────────────┘
+                                       │
+                                       ▼
+         ┌───────────────────────────────────────────────────────────┐
+         │                         JOB OUTPUT                        │
+         │       Separate CAD drawing · Verification report · Logs     │
+         └───────────────────────────────────────────────────────────┘
+
+```
 ## Features
 
 - **Workflow switch (`build_template` in `config.md`)** — controls the pre-build stage:
