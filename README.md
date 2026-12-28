@@ -74,7 +74,9 @@ Generate standardized footing reinforcement detail **template blocks** (`REBAR_D
     │   └── detail-reinforcement.md         # Canonical slash command for OpenCode
     ├── skills/                             # On-demand reusable skill playbooks
     └── tools/
-        ├── request_pipeline.py             # Legacy end-to-end pipeline (contains overwrite risks; Phase 4 refactor pending)
+        ├── file_integrity.py               # Stage 1: streaming SHA-256, symlink/path/output guards & atomic JSON writes
+        ├── job_manager.py                  # Stage 1: isolated .tmp/jobs/<job_id>/ workspace & manifest CLI
+        ├── request_pipeline.py             # Legacy end-to-end pipeline (NOT yet wired to Stage 1 guards; Phase 4 pending)
         ├── resolve_request.py              # Parses a raw message into PDF path, drawing path, and prompt
         ├── extract_inputs.py               # Extracts text and foundation schedule specs from PDFs
         ├── detail_readiness.py             # Pre-build readiness checks + junior-engineer manual drawing brief
@@ -267,18 +269,67 @@ After each run, inspect the JSON summary (also saved under `.tmp/requests/<run-d
 - `layers_used` and `block_entity_layers_verified`: contain only mapped standard layers from `config.md`
 - `detail_options`, `column_source`, `level_info`, `layer_warnings`, and `assumptions`: reviewed for any flagged defaults or ambiguities
 
-## Transitional Implementation Gaps (Pending Phase 4)
+## Phase 4 Stage 1 — Source Safety Foundation (Implemented)
 
-The OpenCode instruction architecture under `AGENTS.md`, `.opencode/`, and `docs/architecture/` defines the target safety model. The following Python implementations are **not yet complete** and remain scheduled for Phase 4:
+Two standalone Python standard-library utilities now provide isolated job workspaces and source-file safety primitives:
 
-- Job manager and `job_manifest.json` persistence (`.tmp/jobs/<job_id>/`).
-- Structured JSON artifact writer/reader CLIs (subagents currently have `edit`/`write` denied).
-- Structured approval-record validation and hash-change invalidation.
+- **`.opencode/tools/file_integrity.py`** — streaming SHA-256 hashing (`1 MiB` buffer), regular-file & extension validation, symlink-escape detection, directory containment checks, protected-input detection, strict `output/` path validation (rejects `..` traversal, symlinks escaping `output/`, and protected sources), and atomic temp+`fsync`+replace writes with overwrite protection.
+- **`.opencode/tools/job_manager.py`** — creates isolated `.tmp/jobs/<job_id>/` workspaces (`input/`, `input/documents/`, `working/`, `artifacts/`, `output/`, `reports/`, `logs/`), preserves original drawing/document filenames and extensions, rejects duplicate job IDs and duplicate document filenames, cleans up partial directories on failure, writes a versioned `artifacts/job_manifest.json` (`schema_version: "1.0"`, timezone-aware ISO-8601 `created_at`, relative internal paths, no approval records yet), and verifies input/original SHA-256 hashes.
+
+### CLI Usage
+
+```bash
+# 1. Initialize an isolated job workspace (originals are never modified)
+python3 .opencode/tools/job_manager.py init \
+  --drawing /path/to/drawing.dwg \
+  --doc /path/to/schedule.pdf \
+  --doc /path/to/bbs.xlsx \
+  --member F1
+
+# 2. Inspect job manifest and directory layout
+python3 .opencode/tools/job_manager.py inspect <job_id>
+
+# 3. Verify SHA-256 integrity of job copies (and originals)
+python3 .opencode/tools/job_manager.py verify <job_id>
+
+# 4. Validate a proposed output path strictly inside output/
+python3 .opencode/tools/job_manager.py validate-output <job_id> --output footing_detail.dxf
+```
+
+### Tests
+
+Synthetic unit tests live in `tests/test_file_integrity.py` and `tests/test_job_manager.py` (no client drawings used; compatible with both `unittest` and `pytest`):
+
+```bash
+python3 -m unittest discover -s tests -v
+# or (when pytest is installed): pytest -q
+```
+
+### Legacy Script Overwrite Risks (NOT Yet Integrated)
+
+Stage 1 is **not yet wired** into legacy scripts. These scripts still carry overwrite/lossy-recovery risks:
+
+- `request_pipeline.py` — overwrites the original DWG via `dxf_to_dwg(readable, drawing)` (line 525) and copies repaired DXF over the original via `shutil.copy2(readable, drawing)` (line 561).
+- `convert_dwg.py` — copies converted output directly to `dst` (line 144) with no `output != input` guard.
+- `repair_structural_dxf.py` — lossy rebuild (hardcodes `doc.units = 4`, drops handles/paperspace/styles/XDATA/non-`CIRCLE` blocks, explodes `DIMENSION`s to `"S-DIM"`, replaces missing `INSERT`s with circles) with no `output != input` guard.
+- `update_existing_reinforcement.py` — saves directly over `drawing_path` (line 1072) with no `--output` flag.
+
+## Transitional Implementation Gaps (Pending Later Phase 4 Stages)
+
+Implemented in Stage 1:
+- Isolated job workspace manager (`.tmp/jobs/<job_id>/`) and versioned `job_manifest.json` persistence.
+- Source immutability primitives, streaming SHA-256 verification, symlink/traversal/output-path guards, and atomic writes (standalone CLIs — not yet integrated into `request_pipeline.py`).
+
+Still pending:
+- Integration of Stage 1 guards into `request_pipeline.py` and CAD/conversion/repair scripts.
+- Non-destructive DXF recovery and preservation audit.
+- Structured JSON artifact writer/reader CLIs (`document_result.json`, `cad_inspection.json`, `repair_report.json`, `verification_report.json`).
+- Approval-record validation and hash-change invalidation.
 - PDF page-level provenance (`extract_inputs.py` currently reports total page count only).
 - Excel extraction via `openpyxl`.
 - Independent read-only output verification CLI (`verify_output.py`).
 - Safe sequential CLI orchestration fallback without source-overwrite paths.
-- Python-side source immutability (`output != input`) and before/after SHA-256 verification.
+- Geometry matching and engineering rule refactoring.
 
 ## Git Hygiene
 

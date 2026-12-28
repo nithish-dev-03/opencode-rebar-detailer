@@ -50,17 +50,27 @@ JOB ARTIFACTS (.tmp/jobs/<job_id>/)
 | OpenCode instructions | `AGENTS.md`, `opencode.jsonc`, `.opencode/commands/detail-reinforcement.md`, `.opencode/agents/*`, `.opencode/skills/*` | Tune permission globs against live OpenCode CLI |
 | Document tools | `extract_inputs.py` (PDF), `resolve_request.py` | Excel extractor (`openpyxl`), provenance refs, cache |
 | CAD tools | `convert_dwg.py`, `layer_config.py`, `detail_readiness.py`, `repair_structural_dxf.py`, `update_existing_reinforcement.py` | Non-destructive repair service, split geometry matcher, separate output writer |
-| Pipeline & verification | `request_pipeline.py` (monolithic) | Job manager, JSON contract validator, independent verifier CLI |
+| Pipeline & verification | `request_pipeline.py` (monolithic legacy) | Safe sequential CLI orchestration, artifact contract validators, independent verifier CLI |
+| Source safety foundation (Stage 1) | `file_integrity.py`, `job_manager.py`, `tests/test_file_integrity.py`, `tests/test_job_manager.py` | Wire guards into `request_pipeline.py` and legacy CAD/conversion/repair scripts |
 
-## Transitional Implementation Gaps (Pending Phase 4)
+## Transitional Implementation Gaps (Pending Later Phase 4 Stages)
 
-The following capabilities are **designed in Phase 3 documentation only** and are **not yet implemented** in Python:
+**Implemented in Phase 4 — Stage 1 (standalone; not yet wired into legacy pipeline):**
+- Job workspace manager (`job_manager.py`) and versioned `job_manifest.json` under `.tmp/jobs/<job_id>/`.
+- Streaming SHA-256 verification, symlink-aware path/containment validation, protected-input detection, `output/` path validation, and atomic JSON/byte writes (`file_integrity.py`).
+- Stage 1 automated tests (`tests/test_file_integrity.py`, `tests/test_job_manager.py`).
 
-- Job manager and `job_manifest.json` persistence (`.tmp/jobs/<job_id>/`).
+**Legacy overwrite risks still active (NOT yet refactored):**
+- `request_pipeline.py` (`dxf_to_dwg(..., drawing)` line 525, `shutil.copy2(readable, drawing)` line 561).
+- `convert_dwg.py` (line 144 copies to `dst` without `output != input` check).
+- `repair_structural_dxf.py` (lossy rebuild, hardcoded `doc.units = 4`, no `output != input` guard).
+- `update_existing_reinforcement.py` (line 1072 overwrites `drawing_path` directly).
+
+**Still pending (Phase 4 Stage 2+):**
 - Structured JSON artifact writer/reader CLIs (`document_result.json`, `cad_inspection.json`, `repair_report.json`, `verification_report.json`).
 - Approval-record validation and invalidation when any bound hash changes.
 - PDF page-level provenance (`extract_inputs.py` currently reports total page count only).
 - Excel extraction (`openpyxl` is installed, extractor CLI not yet built).
 - Independent read-only output verification CLI (`verify_output.py`).
-- Safe sequential CLI orchestration (legacy `request_pipeline.py` still contains overwrite paths).
-- Source immutability (`output != input`) and before/after SHA-256 verification in Python.
+- Non-destructive DXF recovery, geometry matching, and engineering rule separation.
+- Safe sequential CLI orchestration replacing legacy overwrite paths.
