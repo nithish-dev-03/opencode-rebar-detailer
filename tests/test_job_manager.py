@@ -421,14 +421,23 @@ class TestJobManager(unittest.TestCase):
             res = jm.initialize_job(dxf, job_id="sim_01", jobs_root=jobs_root)
             job_dir = Path(res["job_dir"])
 
-            # 1. Simultaneous verify calls stay consistent
+            # 1. Simultaneous verify calls obey strict snapshot binding:
+            #    exactly one persists on snapshot A; the other gets ManifestConflictError
+            #    (never silently overwrites the newer manifest).
             barrier = threading.Barrier(2)
             outcomes = []
+            conflicts = []
+            other_errors = []
 
             def run_verify():
                 barrier.wait()
-                r = jm.verify_job_integrity("sim_01", jobs_root=jobs_root)
-                outcomes.append(r["ok"])
+                try:
+                    r = jm.verify_job_integrity("sim_01", jobs_root=jobs_root)
+                    outcomes.append(r["ok"])
+                except jm.ManifestConflictError:
+                    conflicts.append(True)
+                except Exception as exc:
+                    other_errors.append(exc)
 
             t1 = threading.Thread(target=run_verify)
             t2 = threading.Thread(target=run_verify)
@@ -436,7 +445,10 @@ class TestJobManager(unittest.TestCase):
             t2.start()
             t1.join()
             t2.join()
-            self.assertEqual(outcomes, [True, True])
+            self.assertEqual(other_errors, [])
+            self.assertGreaterEqual(len(outcomes), 1)
+            self.assertEqual(len(outcomes) + len(conflicts), 2)
+            self.assertTrue(all(outcomes))
 
             # 2. Optimistic concurrency detects stale manifest SHA-256
             with self.assertRaises(jm.ManifestConflictError):
@@ -456,6 +468,166 @@ class TestJobManager(unittest.TestCase):
                         jobs_root=jobs_root,
                         timeout_seconds=0.1,
                     )
+
+    def test_read_manifest_with_digest_single_read_consistency(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_dir = tdp / "src"
+            jobs_root = tdp / "jobs"
+            src_dir.mkdir()
+            dxf, *_ = self._create_inputs(src_dir)
+            res = jm.initialize_job(dxf, job_id="dig_01", jobs_root=jobs_root)
+            job_dir = Path(res["job_dir"])
+            mpath = job_dir / jm.MANIFEST_REL_PATH
+            expected_raw = mpath.read_bytes()
+            expected_sha = hashlib.sha256(expected_raw).hexdigest()
+
+            # Confirm sha256_file is NOT called (single read_bytes only)
+            with mock.patch.object(jm, "sha256_file", side_effect=AssertionError("Must not reopen manifest!")):
+                manifest, digest = jm._read_manifest_with_digest(job_dir)
+            self.assertEqual(digest, expected_sha)
+            self.assertEqual(manifest["job_id"], "dig_01")
+
+    def test_manifest_change_during_verification_rejects_stale_result(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_dir = tdp / "src"
+            jobs_root = tdp / "jobs"
+            src_dir.mkdir()
+            dxf, _dwg, pdf, *_ = self._create_inputs(src_dir)
+            res = jm.initialize_job(dxf, [pdf], job_id="stale_01", jobs_root=jobs_root)
+            job_dir = Path(res["job_dir"])
+            mpath = job_dir / jm.MANIFEST_REL_PATH
+
+            real_verify_snap = jm.verify_file_snapshot
+            injected = {"done": False}
+
+            def mutate_manifest_mid_verify(*args, **kwargs):
+                out = real_verify_snap(*args, **kwargs)
+                if not injected["done"]:
+                    injected["done"] = True
+                    # Simulate another process recording a newer FAILED manifest snapshot B
+                    def _to_failed(cur):
+                        cur["source_integrity"] = "FAILED"
+                        cur["status"] = "INTEGRITY_FAILED"
+                        cur["integrity_failures"] = [{"target": "newer", "status": "MODIFIED"}]
+                        return cur
+                    jm.update_job_manifest(job_dir, _to_failed)
+                return out
+
+            with mock.patch.object(jm, "verify_file_snapshot", side_effect=mutate_manifest_mid_verify):
+                with self.assertRaises(jm.ManifestConflictError):
+                    jm.verify_job_integrity("stale_01", jobs_root=jobs_root, persist_status=True)
+
+            # Snapshot B MUST remain intact — stale VERIFIED must never overwrite it!
+            after = json.loads(mpath.read_text(encoding="utf-8"))
+            self.assertEqual(after["source_integrity"], "FAILED")
+            self.assertEqual(after["status"], "INTEGRITY_FAILED")
+            self.assertEqual(after["integrity_failures"], [{"target": "newer", "status": "MODIFIED"}])
+
+    def test_unrelated_manifest_update_during_verification_triggers_conflict(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_dir = tdp / "src"
+            jobs_root = tdp / "jobs"
+            src_dir.mkdir()
+            dxf, *_ = self._create_inputs(src_dir)
+            res = jm.initialize_job(dxf, job_id="unrel_01", jobs_root=jobs_root)
+            job_dir = Path(res["job_dir"])
+            mpath = job_dir / jm.MANIFEST_REL_PATH
+
+            real_verify_snap = jm.verify_file_snapshot
+            injected = {"done": False}
+
+            def touch_unrelated(*args, **kwargs):
+                out = real_verify_snap(*args, **kwargs)
+                if not injected["done"]:
+                    injected["done"] = True
+                    jm.update_job_manifest(job_dir, lambda c: {**c, "note": "updated-by-other-process"})
+                return out
+
+            with mock.patch.object(jm, "verify_file_snapshot", side_effect=touch_unrelated):
+                with self.assertRaises(jm.ManifestConflictError):
+                    jm.verify_job_integrity("unrel_01", jobs_root=jobs_root, persist_status=True)
+
+            after = json.loads(mpath.read_text(encoding="utf-8"))
+            self.assertEqual(after.get("note"), "updated-by-other-process")
+
+    def test_identity_metadata_validation_strict_types(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_dir = tdp / "src"
+            jobs_root = tdp / "jobs"
+            src_dir.mkdir()
+            dxf, *_ = self._create_inputs(src_dir)
+            res = jm.initialize_job(dxf, job_id="meta_01", jobs_root=jobs_root)
+            job_dir = Path(res["job_dir"])
+            base_manifest = json.loads((job_dir / jm.MANIFEST_REL_PATH).read_text(encoding="utf-8"))
+
+            def make_copy():
+                return json.loads(json.dumps(base_manifest))
+
+            # Null st_dev/st_ino allowed
+            m_null = make_copy()
+            m_null["inputs"]["drawing"]["identity"]["st_dev"] = None
+            m_null["inputs"]["drawing"]["identity"]["st_ino"] = None
+            jm.validate_manifest(m_null, job_dir=job_dir)
+
+            # Non-dict identity rejected
+            m_bad = make_copy()
+            m_bad["inputs"]["drawing"]["identity"] = "not-a-dict"
+            with self.assertRaises(jm.JobError):
+                jm.validate_manifest(m_bad, job_dir=job_dir)
+
+            # Non-dict copy_identity rejected
+            m_bad_copy = make_copy()
+            m_bad_copy["inputs"]["drawing"]["copy_identity"] = [1, 2, 3]
+            with self.assertRaises(jm.JobError):
+                jm.validate_manifest(m_bad_copy, job_dir=job_dir)
+
+            # Non-bool is_symlink rejected
+            m_sym = make_copy()
+            m_sym["inputs"]["drawing"]["identity"]["is_symlink"] = "false"
+            with self.assertRaises(jm.JobError):
+                jm.validate_manifest(m_sym, job_dir=job_dir)
+
+            # Non-string resolved_path rejected
+            m_rp = make_copy()
+            m_rp["inputs"]["drawing"]["identity"]["resolved_path"] = 123
+            with self.assertRaises(jm.JobError):
+                jm.validate_manifest(m_rp, job_dir=job_dir)
+
+            # Boolean supplied as integer field rejected
+            for field in ("st_dev", "st_ino", "mtime_ns"):
+                m_bool = make_copy()
+                m_bool["inputs"]["drawing"]["identity"][field] = True
+                with self.assertRaises(jm.JobError):
+                    jm.validate_manifest(m_bool, job_dir=job_dir)
+                m_str = make_copy()
+                m_str["inputs"]["drawing"]["identity"][field] = "42"
+                with self.assertRaises(jm.JobError):
+                    jm.validate_manifest(m_str, job_dir=job_dir)
+
+    def test_cli_reports_manifest_conflict_distinctly(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_dir = tdp / "src"
+            jobs_root = tdp / "jobs"
+            src_dir.mkdir()
+            dxf, *_ = self._create_inputs(src_dir)
+            jm.initialize_job(dxf, job_id="cliconf_01", jobs_root=jobs_root)
+
+            with mock.patch.object(jm, "verify_job_integrity", side_effect=jm.ManifestConflictError("changed")):
+                import io
+                from contextlib import redirect_stdout
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = jm.main(["verify", "cliconf_01", "--jobs-root", str(jobs_root)])
+                self.assertEqual(rc, 1)
+                payload = json.loads(buf.getvalue())
+                self.assertEqual(payload["error_type"], "MANIFEST_CONFLICT")
 
 
 if __name__ == "__main__":

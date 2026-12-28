@@ -199,11 +199,12 @@ def manifest_lock(
 
 
 def _read_manifest_with_digest(job_dir: Path) -> tuple[dict[str, Any], str]:
+    """Read manifest bytes once, validate JSON, and hash those exact same bytes."""
     manifest_path = validate_relative_artifact_path(MANIFEST_REL_PATH, job_dir)
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Job manifest not found: {manifest_path}")
     raw = manifest_path.read_bytes()
-    digest = sha256_file(manifest_path)
+    digest = hashlib.sha256(raw).hexdigest()
     try:
         manifest = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -308,6 +309,27 @@ def _validate_iso_tz_timestamp(value: Any, field: str) -> None:
         raise JobError(f"Manifest field '{field}' must be timezone-aware: {value!r}")
 
 
+def _validate_identity_metadata(identity: Any, field_label: str) -> None:
+    """Validate optional ``identity`` / ``copy_identity`` metadata structure."""
+    if not isinstance(identity, dict):
+        raise JobError(f"Manifest field '{field_label}' must be a JSON object when present.")
+    if "is_symlink" in identity and not isinstance(identity["is_symlink"], bool):
+        raise JobError(
+            f"Manifest field '{field_label}.is_symlink' must be a boolean, got {identity['is_symlink']!r}."
+        )
+    if "resolved_path" in identity and not isinstance(identity["resolved_path"], str):
+        raise JobError(
+            f"Manifest field '{field_label}.resolved_path' must be a string, got {identity['resolved_path']!r}."
+        )
+    for int_key in ("st_dev", "st_ino", "mtime_ns"):
+        if int_key in identity:
+            val = identity[int_key]
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
+                raise JobError(
+                    f"Manifest field '{field_label}.{int_key}' must be an integer or null, got {val!r}."
+                )
+
+
 def _validate_input_entry(entry: Any, label: str, job_dir: Path | None = None) -> None:
     if not isinstance(entry, dict):
         raise JobError(f"Manifest input entry '{label}' must be a mapping.")
@@ -324,6 +346,10 @@ def _validate_input_entry(entry: Any, label: str, job_dir: Path | None = None) -
         raise UnsafePathError(
             f"Manifest input entry '{label}' job_path must be a safe relative path: {entry['job_path']!r}"
         )
+    if "identity" in entry:
+        _validate_identity_metadata(entry["identity"], f"{label}.identity")
+    if "copy_identity" in entry:
+        _validate_identity_metadata(entry["copy_identity"], f"{label}.copy_identity")
     if job_dir is not None:
         validate_relative_artifact_path(entry["job_path"], job_dir)
 
@@ -510,14 +536,7 @@ def load_job_manifest(
 ) -> tuple[Path, dict[str, Any]]:
     """Load and validate ``artifacts/job_manifest.json`` for an existing job."""
     job_dir = _resolve_job_dir(job_id_or_dir, jobs_root=jobs_root)
-    manifest_path = validate_relative_artifact_path(MANIFEST_REL_PATH, job_dir)
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"Job manifest not found: {manifest_path}")
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise JobError(f"Job manifest is invalid JSON ({manifest_path}): {exc}") from exc
-    validate_manifest(manifest, job_dir=job_dir)
+    manifest, _digest = _read_manifest_with_digest(job_dir)
     return job_dir, manifest
 
 
@@ -619,13 +638,17 @@ def verify_job_integrity(
 ) -> dict[str, Any]:
     """Verify SHA-256, byte size, and filesystem identity for job inputs (and originals).
 
-    When ``persist_status=True`` (default), atomically updates
-    ``source_integrity``, ``last_verified_at``, and ``integrity_failures`` inside
-    a locked read-modify-write of ``artifacts/job_manifest.json`` (without
-    modifying ``schema_version`` or unrelated fields). Backward-compatible with
-    legacy manifests that omit optional ``identity`` / ``copy_identity`` metadata.
+    Snapshot binding (optimistic concurrency):
+    - Reads manifest bytes once and records ``snapshot_sha256`` from those exact bytes.
+    - Verifies files against that snapshot *without* holding the manifest lock during
+      potentially lengthy hashing.
+    - When ``persist_status=True``, persists the result ONLY if the manifest digest
+      still equals ``snapshot_sha256`` under ``manifest_lock()``. If the manifest
+      changed concurrently, raises ``ManifestConflictError`` without overwriting the
+      newer manifest or applying a stale ``VERIFIED`` status.
     """
-    job_dir, manifest = load_job_manifest(job_id_or_dir, jobs_root=jobs_root)
+    job_dir = _resolve_job_dir(job_id_or_dir, jobs_root=jobs_root)
+    manifest, snapshot_sha256 = _read_manifest_with_digest(job_dir)
     checks: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -697,6 +720,7 @@ def verify_job_integrity(
             verified_at,
             failures,
             timeout_seconds=lock_timeout_seconds,
+            expected_manifest_sha256=snapshot_sha256,
         )
         manifest_updated = True
 
@@ -704,6 +728,7 @@ def verify_job_integrity(
         "ok": ok,
         "job_id": manifest["job_id"],
         "job_dir": str(job_dir),
+        "manifest_snapshot_sha256": snapshot_sha256,
         "last_verified_at": verified_at,
         "manifest_updated": manifest_updated,
         "source_integrity": "VERIFIED" if ok else "FAILED",
@@ -879,8 +904,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(json.dumps(res, indent=2))
             return 0
+    except ManifestConflictError as exc:
+        print(json.dumps({"ok": False, "error_type": "MANIFEST_CONFLICT", "error": str(exc)}, indent=2))
+        return 1
+    except ManifestLockError as exc:
+        print(json.dumps({"ok": False, "error_type": "MANIFEST_LOCK_TIMEOUT", "error": str(exc)}, indent=2))
+        return 1
+    except HashMismatchError as exc:
+        print(json.dumps({"ok": False, "error_type": "HASH_MISMATCH", "error": str(exc), "report": exc.report}, indent=2))
+        return 1
+    except JobError as exc:
+        print(json.dumps({"ok": False, "error_type": "JOB_ERROR", "error": str(exc)}, indent=2))
+        return 1
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        print(json.dumps({"ok": False, "error_type": type(exc).__name__, "error": str(exc)}, indent=2))
         return 1
     return 1
 
