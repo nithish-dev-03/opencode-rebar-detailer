@@ -11,31 +11,78 @@ Update **existing** AutoCAD `.dwg` or `.dxf` drawings **in place** by saving sta
 - **Core architecture:** OpenCode instructions orchestrate workflows; Python (`rebar_detailer` + `.opencode/tools`) handles all cross-platform path resolution, validation, conversion, extraction, drafting, and diagnostics.
 - **Interpreter rule:** Always run commands through the project virtual environment (`.venv\Scripts\python.exe` on Windows, `.venv/bin/python` on Linux). The CLI refuses to silently fall back to an unrelated global Python installation when `.venv` is missing or invalid.
 
-## Setup
+## Setup (using `uv`)
+
+This project uses **`uv`** with `pyproject.toml` and `.python-version` (`3.12`). `uv` installs the exact Python version and manages `.venv` automatically on both Windows and Linux.
 
 ### Windows (PowerShell)
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-.venv\Scripts\python.exe -m pip install -r requirements.txt
+# 1. Install uv
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+# (Alternative: winget install --id=astral-sh.uv -e)
+
+# 2. Restart PowerShell (or refresh PATH), then verify uv
+uv --version
+
+# 3. Install Python 3.12 (pinned by .python-version)
+uv python install 3.12
+
+# 4. Create .venv and install project dependencies
+uv sync
+
+# 5. Verify environment, dependencies, and external tools
 .venv\Scripts\python.exe -m rebar_detailer doctor
+```
+
+Optional: activate `.venv` in your current PowerShell session:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
 ```
 
 ### Linux / macOS (Bash)
 
 ```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-.venv/bin/python -m pip install -r requirements.txt
+# 1. Install uv
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 2. Reload shell (or export PATH="$HOME/.local/bin:$PATH"), then verify uv
+uv --version
+
+# 3. Install Python 3.12 (pinned by .python-version)
+uv python install 3.12
+
+# 4. Create .venv and install project dependencies
+uv sync
+
+# 5. Verify environment, dependencies, and external tools
 .venv/bin/python -m rebar_detailer doctor
 ```
 
-`requirements.txt` installs:
+Optional: activate `.venv` in your current Bash session:
+
+```bash
+source .venv/bin/activate
+```
+
+`pyproject.toml` (and `requirements.txt` for compatibility) installs:
 - `ezdxf>=1.3.0`
 - `pypdf>=4.0.0`
 
-> Do **not** rely on automatic package installation during agent runs. Install dependencies once into `.venv`, then use the exact `.venv` interpreter for every command.
+> Do **not** rely on automatic package installation (`uv sync` / `uv add` / `pip install`) during agent runs. Run `uv sync` once during setup, then invoke the exact `.venv` interpreter (or `uv run --no-sync python`) for every command.
+
+### Common `uv` Commands
+
+| Task | Command |
+| --- | --- |
+| Install Python 3.12 | `uv python install 3.12` |
+| List installed/available Pythons | `uv python list` |
+| Create/update `.venv` and install deps | `uv sync` |
+| Recreate `.venv` cleanly with Python 3.12 | `uv sync --python 3.12 --reinstall` |
+| Run CLI without syncing | `uv run --no-sync python -m rebar_detailer doctor` |
+| Update lockfile after changing `pyproject.toml` | `uv lock` |
+| Regenerate `requirements.txt` from lockfile | `uv export --no-hashes --no-dev -o requirements.txt` |
 
 ### External Tools
 
@@ -182,21 +229,72 @@ No API keys, credentials, or raw PDF document contents are written into timing l
 
 ## Docker
 
-The container sets `REBAR_ALLOW_SYSTEM_PYTHON=1` explicitly because Python 3.12 and dependencies are baked directly into the image without a `.venv`.
+The container uses `uv` during `docker compose build` to install dependencies and sets `REBAR_ALLOW_SYSTEM_PYTHON=1` explicitly because Python 3.12, `ezdxf`, `pypdf`, `poppler-utils` (`pdftotext`/`pdfinfo`), `Xvfb`, and Qt/XCB runtime libraries are baked directly into the image without a `.venv`. There is no extra install step after `docker compose build`.
+
+`compose.yaml` defines the one-shot service `rebar-pipeline` (use `docker compose run --rm`, not `docker compose up`) with these mounts:
+
+- `WORK_DIR` → `/data` (directory containing your PDF schedule and drawing)
+- `./.tmp` → `/app/.tmp` (reports, manual briefs, backups)
+- `ODA_DIR` → `/opt/oda-file-converter:ro` (defaults to `${HOME}/.local/opt/oda-file-converter`; required only for native `.dwg` files)
+
+### Build
 
 ```bash
-# Build
 docker compose build
+```
 
-# Run with Docker Compose (DXF or DWG; mount host ODA for DWG)
+### Run on Linux (Bash)
+
+```bash
+# Check container environment and external tools
+docker compose run --rm rebar-pipeline doctor
+
+# Check active config.md layers and build_template flag
+docker compose run --rm rebar-pipeline layers
+
+# Optional preflight check (no drawing edits)
+WORK_DIR=/path/to/your/drawings docker compose run --rm rebar-pipeline preflight \
+  --pdf /data/schedule.pdf \
+  --drawing /data/footings.dwg
+
+# Run the full pipeline (add ODA_DIR=/custom/oda if not in ~/.local/opt/oda-file-converter)
 WORK_DIR=/path/to/your/drawings docker compose run --rm rebar-pipeline run \
   --pdf /data/schedule.pdf \
   --drawing /data/footings.dwg \
   --prompt "create the detailed reinforcement template for F1"
+
+# Keep host file ownership on updated drawings and .tmp/ reports
+WORK_DIR=/path/to/your/drawings docker compose run --rm --user "$(id -u):$(id -g)" rebar-pipeline run \
+  --pdf /data/schedule.pdf \
+  --drawing /data/footings.dwg \
+  --prompt "create the detailed reinforcement template for F1"
+
+# PDF-only schedule extraction (no drawing/ODA needed)
+WORK_DIR=/path/to/pdf-folder docker compose run --rm rebar-pipeline extract \
+  /data/schedule.pdf
 ```
 
+### Run on Windows (PowerShell)
+
+```powershell
+# Check container environment
+docker compose run --rm rebar-pipeline doctor
+
+# Run with a DXF file (no ODA mount needed)
+$env:WORK_DIR = "C:\path\to\folder-with-pdf-and-dxf"
+docker compose run --rm rebar-pipeline run `
+  --pdf "/data/schedule.pdf" `
+  --drawing "/data/footings.dxf" `
+  --prompt "create the detailed reinforcement template for F1"
+```
+
+If your PDF and drawing are in different host folders, place them in one directory for `WORK_DIR` or pass separate `-v` mounts with `docker run`.
+
+> **Important for `.dwg` in Docker on Windows:** The container is Linux, so `ODA_DIR` must point to the **Linux** ODA File Converter build (not a Windows `.exe`). On Windows, either install the Windows ODA File Converter and run `.venv\Scripts\python.exe -m rebar_detailer` natively, or export your `.dwg` to `.dxf` before running in Docker.
+
+### Direct `docker run` (DXF)
+
 ```bash
-# Run with docker run (DXF)
 docker run --rm \
   -v /path/to/your/drawings:/data \
   -v "$PWD/.tmp:/app/.tmp" \
@@ -215,7 +313,9 @@ docker run --rm \
 ├── compose.yaml                             # Docker Compose service
 ├── Dockerfile                               # Python 3.12 + poppler-utils + Xvfb + Qt/XCB runtime
 ├── opencode.jsonc                           # OpenCode /detail-reinforcement command config
-├── requirements.txt                         # Python dependencies
+├── .python-version                          # Pinned Python version for uv (3.12)
+├── pyproject.toml                           # Project metadata & dependencies for uv
+├── requirements.txt                         # Synced pip-compatible dependency list
 ├── rebar_detailer/
 │   ├── __init__.py
 │   └── __main__.py                          # Unified cross-platform CLI (python -m rebar_detailer)
@@ -245,11 +345,13 @@ docker run --rm \
 ```bash
 # Linux
 .venv/bin/python -m unittest discover -s tests -v
+# or: uv run --no-sync python -m unittest discover -s tests -v
 ```
 
 ```powershell
 # Windows (PowerShell)
 .venv\Scripts\python.exe -m unittest discover -s tests -v
+# or: uv run --no-sync python -m unittest discover -s tests -v
 ```
 
 ## Output Style, Layers & Safety Guarantees

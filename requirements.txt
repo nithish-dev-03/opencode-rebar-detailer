@@ -1,3 +1,5 @@
+# Kept in sync with pyproject.toml for pip/non-uv tooling.
+# Preferred setup: use `uv sync` (reads pyproject.toml and .python-version).
 ezdxf>=1.3.0
 pypdf>=4.0.0
 # Optional system tools (not pip):

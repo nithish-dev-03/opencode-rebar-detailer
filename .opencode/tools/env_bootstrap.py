@@ -108,15 +108,13 @@ def setup_command_for(
     is_win: bool | None = None,
     missing_deps: bool = False,
 ) -> str:
-    """Return a single actionable setup command for the detected OS."""
+    """Return a single actionable uv setup command for the detected OS."""
     win = _is_windows(None if is_win is None else ("windows" if is_win else "linux"))
-    if win:
-        if missing_deps:
-            return r".venv\Scripts\python.exe -m pip install -r requirements.txt"
-        return r"py -3.12 -m venv .venv; .venv\Scripts\python.exe -m pip install -r requirements.txt"
     if missing_deps:
-        return ".venv/bin/python -m pip install -r requirements.txt"
-    return "python3.12 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt"
+        return "uv sync"
+    if win:
+        return "uv python install 3.12; uv sync --python 3.12"
+    return "uv python install 3.12 && uv sync --python 3.12"
 
 
 def parse_requirements(requirements_path: Path) -> list[tuple[str, str | None]]:

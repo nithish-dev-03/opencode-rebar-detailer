@@ -15,7 +15,7 @@ or pasted into modelspace.
   - Windows: `.venv\Scripts\python.exe`
   - Linux / macOS: `.venv/bin/python`
 - Never silently fall back to an unrelated global Python installation (`python`, `python3`, `py`, `pip`).
-- Do NOT auto-install packages during agent runs. If `.venv` or a dependency is missing, report the returned `setup_command` and stop.
+- Environment setup uses `uv` (`pyproject.toml` + `.python-version`), but do NOT auto-install packages (`uv sync`, `uv add`, `pip install`) during agent runs. If `.venv` or a dependency is missing, report the returned `setup_command` and stop.
 - Run commands through the unified Python CLI (`<venv-python> -m rebar_detailer <command>`):
   - Environment diagnostics: `doctor`
   - Input & converter validation: `preflight`

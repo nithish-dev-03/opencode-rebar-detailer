@@ -19,25 +19,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          enable-cache: true
 
-      - name: Create .venv and install dependencies (Linux)
-        if: runner.os == 'Linux'
+      - name: Install Python and sync dependencies with uv
         run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install -r requirements.txt
-
-      - name: Create .venv and install dependencies (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          python -m venv .venv
-          .venv\Scripts\python.exe -m pip install --upgrade pip
-          .venv\Scripts\python.exe -m pip install -r requirements.txt
+          uv python install ${{ matrix.python-version }}
+          uv sync --python ${{ matrix.python-version }}
 
       - name: Run unit tests (Linux)
         if: runner.os == 'Linux'

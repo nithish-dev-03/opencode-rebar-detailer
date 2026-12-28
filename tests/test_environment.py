@@ -63,7 +63,8 @@ class TestEnvironmentBootstrap(unittest.TestCase):
             self.assertEqual(report["error_code"], PYTHON_NOT_FOUND)
             self.assertFalse(report["retryable"])
             self.assertIsNone(report["python"]["executable"])
-            self.assertIn(".venv/bin/python", report["setup_command"])
+            self.assertIn("uv python install 3.12", report["setup_command"])
+            self.assertIn("uv sync --python 3.12", report["setup_command"])
 
     def test_missing_venv_windows_setup_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -77,7 +78,8 @@ class TestEnvironmentBootstrap(unittest.TestCase):
             self.assertFalse(report["ok"])
             self.assertEqual(report["error_code"], PYTHON_NOT_FOUND)
             self.assertEqual(report["platform"]["system"], "Windows")
-            self.assertIn(r".venv\Scripts\python.exe", report["setup_command"])
+            self.assertIn("uv python install 3.12", report["setup_command"])
+            self.assertIn("uv sync --python 3.12", report["setup_command"])
 
     def test_explicit_system_python_opt_in(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -167,7 +169,7 @@ class TestEnvironmentBootstrap(unittest.TestCase):
             self.assertEqual(report["error_code"], DEPENDENCY_MISSING)
             self.assertEqual(report["python"]["executable"], str(fake_py))
             self.assertEqual(report["dependencies"]["missing"][0]["package"], "ezdxf")
-            self.assertIn("pip install -r requirements.txt", report["setup_command"])
+            self.assertEqual(report["setup_command"], "uv sync")
 
 
 if __name__ == "__main__":
